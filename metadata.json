@@ -1,6 +1,6 @@
 {
   "name": "SafeStep Booth | بوث السوار الذكي لحماية الأطفال في المولات",
   "description": "منصة تشغيلية وتفاعلية متكاملة لبوث السوار الذكي لحماية الأطفال داخل المراكز التجارية مع رادار تتبع داخلي واستوديو طباعة أكواد QR",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["geolocation"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

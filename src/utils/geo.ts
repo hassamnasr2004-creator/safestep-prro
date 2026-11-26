@@ -2,10 +2,10 @@ import { CalibrationState, ExitGatePoint, GpsPoint } from '../types/safestep';
 import { DEFAULT_GATE_RADIUS_METERS } from '../data/safestepData';
 
 const EARTH_RADIUS_M = 6371000;
-const EMA_ALPHA = 0.35;
-const STATIONARY_DEADBAND_M = 2.5;
+const EMA_ALPHA = 0.5;
+const STATIONARY_DEADBAND_M = 2.2;
 export const HIGH_ACCURACY_THRESHOLD_M = 25;
-export const COARSE_ACCURACY_THRESHOLD_M = 30;
+export const COARSE_ACCURACY_THRESHOLD_M = 35;
 
 export function isHighAccuracy(pt: GpsPoint | null | undefined): boolean {
   if (!pt) return false;
@@ -57,8 +57,9 @@ export function computeBearingDegrees(
 }
 
 /**
- * Smooths raw GPS coordinates with accuracy protection, stationary deadband (< 2.5m),
- * and Exponential Moving Average (alpha = 0.35).
+ * Smooths raw GPS coordinates while snapping immediately on accuracy upgrades,
+ * stale previous fixes, or real large position corrections so the pin always
+ * reflects the device's true current location.
  */
 export function smoothGpsPoint(prev: GpsPoint | null, raw: GpsPoint): GpsPoint {
   const normalizedRaw: GpsPoint = {
@@ -69,23 +70,39 @@ export function smoothGpsPoint(prev: GpsPoint | null, raw: GpsPoint): GpsPoint {
 
   if (!prev) return normalizedRaw;
 
-  // Never let coarse Wi-Fi/IP (>30m) overwrite a high-accuracy GNSS fix (<=25m)
-  if (isHighAccuracy(prev) && isCoarseFix(normalizedRaw)) {
+  const ageMs = normalizedRaw.ts - prev.ts;
+
+  // Reject a severely coarse Wi-Fi/IP blip only if we have a fresh high-accuracy fix (<20s)
+  if (
+    ageMs < 20000 &&
+    prev.accuracy <= 20 &&
+    normalizedRaw.accuracy > Math.max(65, prev.accuracy * 3)
+  ) {
     return { ...prev, ts: normalizedRaw.ts };
   }
 
-  // Immediately snap if upgrading from coarse Wi-Fi to real smartphone GNSS
-  if (isCoarseFix(prev) && isHighAccuracy(normalizedRaw)) {
+  // Immediately snap if previous fix is stale (>20s) or accuracy improved meaningfully
+  if (
+    ageMs > 20000 ||
+    normalizedRaw.accuracy < prev.accuracy * 0.65 ||
+    (isCoarseFix(prev) && !isCoarseFix(normalizedRaw))
+  ) {
     return normalizedRaw;
   }
 
   const delta = haversineMeters(prev, normalizedRaw);
+
+  // Immediately snap on real large moves / location corrections (>35m) instead of blending to a fake midpoint
+  if (delta > 35 && (normalizedRaw.accuracy <= 65 || normalizedRaw.accuracy <= prev.accuracy)) {
+    return normalizedRaw;
+  }
+
   const isStationarySpeed =
     normalizedRaw.speed === null ||
     normalizedRaw.speed === undefined ||
     normalizedRaw.speed < 0.6;
 
-  // Deadband: ignore micro-jitter < 2.5m when standing still
+  // Deadband: ignore tiny micro-jitter (< 2.2m) when standing still
   if (delta < STATIONARY_DEADBAND_M && isStationarySpeed) {
     return {
       ...prev,
@@ -94,7 +111,7 @@ export function smoothGpsPoint(prev: GpsPoint | null, raw: GpsPoint): GpsPoint {
     };
   }
 
-  // Smooth EMA filter (alpha = 0.35)
+  // Responsive EMA smoothing (alpha = 0.5)
   const lat = prev.lat + EMA_ALPHA * (normalizedRaw.lat - prev.lat);
   const lng = prev.lng + EMA_ALPHA * (normalizedRaw.lng - prev.lng);
 
@@ -126,7 +143,7 @@ export function applyCalibrationToChild(
 
   if (!rawChild) return calibration.anchoredPoint;
 
-  // For two real GPS devices, apply the zero-point indoor baseline offset
+  // Apply the calibrated zero-point offset cleanly across both live GPS feeds
   return {
     ...rawChild,
     lat: rawChild.lat + calibration.latBias,

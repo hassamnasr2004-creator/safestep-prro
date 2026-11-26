@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "leaflet/dist/leaflet.css";
 
 @layer base {
   html {
@@ -28,30 +27,6 @@
   -webkit-backdrop-filter: blur(28px);
   border: 1px solid rgba(255, 255, 255, 0.92);
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
-}
-
-/* Minimal unobtrusive Leaflet customization */
-.leaflet-container {
-  font-family: 'Alexandria', -apple-system, sans-serif !important;
-  background: #F5F5F7 !important;
-  z-index: 0 !important;
-}
-
-.leaflet-tile-pane {
-  filter: saturate(0.28) brightness(1.06) contrast(0.92);
-}
-
-.leaflet-control-attribution {
-  font-size: 9px !important;
-  background: rgba(255, 255, 255, 0.55) !important;
-  backdrop-filter: blur(8px);
-  color: #86868B !important;
-  padding: 1px 6px !important;
-  border-radius: 999px 0 0 0 !important;
-}
-
-.leaflet-control-attribution a {
-  color: #86868B !important;
 }
 
 /* iOS Find My pulsing blue parent ring */
@@ -88,6 +63,29 @@
   animation: alertBreath 1.4s ease-in-out infinite;
 }
 
+@keyframes childAlertHalo {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.72;
+  }
+  75% {
+    transform: scale(1.85);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.85);
+    opacity: 0;
+  }
+}
+
+.ios-child-alert-pulse {
+  animation: childAlertHalo 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.ios-child-safe-pulse {
+  animation: childAlertHalo 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
 @keyframes guidanceDashFlow {
   from {
     stroke-dashoffset: 28;
@@ -104,6 +102,8 @@
 @media (prefers-reduced-motion: reduce) {
   .ios-parent-pulse,
   .ios-alert-pulse,
+  .ios-child-alert-pulse,
+  .ios-child-safe-pulse,
   .guidance-path-animated {
     animation: none;
   }

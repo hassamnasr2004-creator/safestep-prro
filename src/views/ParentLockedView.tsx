@@ -24,6 +24,8 @@ interface ParentLockedViewProps {
   onArrivedAtChild: () => void;
   onExpandAlert: () => void;
   onCalibrateNow: () => void;
+  onRefreshGps?: () => void;
+  onSetManualLocation?: (lat: number, lng: number) => void;
 }
 
 export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
@@ -43,6 +45,8 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   onArrivedAtChild,
   onExpandAlert,
   onCalibrateNow,
+  onRefreshGps,
+  onSetManualLocation,
 }) => {
   const [showPin, setShowPin] = useState(false);
 
@@ -71,6 +75,8 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         guidanceActive={guidanceActive}
         exitGates={session?.exitGates || []}
         onCalibrateNow={onCalibrateNow}
+        onRefreshGps={onRefreshGps}
+        onSetManualLocation={onSetManualLocation}
         onArrivedAtChild={onArrivedAtChild}
       />
 

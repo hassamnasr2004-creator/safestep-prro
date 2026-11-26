@@ -83,16 +83,20 @@ export const ReturnBandView: React.FC<ReturnBandViewProps> = ({
                       setErrorMsg('');
                       setCompletedName(null);
                     }}
-                    className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-2 transition-all ${
+                    className={`pr-1.5 pl-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-2 transition-all ${
                       isSelected
                         ? 'bg-[#1D1D1F] text-white shadow-sm'
                         : 'bg-white text-[#1D1D1F] border border-[#E5E5EA]'
                     }`}
                   >
-                    <span
-                      className="w-2.5 h-2.5 rounded-full"
-                      style={{ backgroundColor: style.accent }}
-                    />
+                    <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0">
+                      <img
+                        src={style.imageUrl}
+                        alt={style.name}
+                        referrerPolicy="no-referrer"
+                        className="w-5 h-5 object-contain mix-blend-multiply"
+                      />
+                    </span>
                     <span>{sess.childName}</span>
                   </button>
                 );

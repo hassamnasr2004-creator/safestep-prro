@@ -113,7 +113,7 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
           className="w-full py-3.5 px-5 rounded-full bg-[#34C759] hover:bg-[#2EB350] text-white font-bold text-sm sm:text-base shadow-[0_10px_24px_rgba(0,0,0,0.18)] flex items-center justify-center gap-2 transition-transform active:scale-95"
         >
           <CheckCircle2 className="w-5 h-5" strokeWidth={2.2} />
-          <span>تم الوصول للطفل</span>
+          <span>تم الوصول — الطفل في المنطقة الآمنة</span>
         </button>
       </div>
     </div>

@@ -10,6 +10,7 @@ export const BAND_STYLES: BandStyle[] = [
     color: '#1C1C1E',
     accent: '#FF9500',
     ring: '#3A3A3C',
+    imageUrl: '/src/assets/images/band_midnight_product_1795732155467.jpg',
   },
   {
     id: 'crimson',
@@ -17,6 +18,7 @@ export const BAND_STYLES: BandStyle[] = [
     color: '#C92A2A',
     accent: '#007AFF',
     ring: '#E03131',
+    imageUrl: '/src/assets/images/band_crimson_product_1795732156596.jpg',
   },
   {
     id: 'slate',
@@ -24,6 +26,7 @@ export const BAND_STYLES: BandStyle[] = [
     color: '#48484A',
     accent: '#34C759',
     ring: '#636366',
+    imageUrl: '/src/assets/images/band_slate_product_1795732158082.jpg',
   },
   {
     id: 'pearl',
@@ -31,6 +34,7 @@ export const BAND_STYLES: BandStyle[] = [
     color: '#E5E5EA',
     accent: '#007AFF',
     ring: '#C7C7CC',
+    imageUrl: '/src/assets/images/band_pearl_product_1795732157681.jpg',
   },
 ];
 

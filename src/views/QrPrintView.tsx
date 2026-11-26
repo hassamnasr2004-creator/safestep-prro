@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Download, Printer } from 'lucide-react';
-import { BAND_STYLE_MAP, createNumericBandId } from '../data/safestepData';
+import { Download, Plus, Printer, QrCode } from 'lucide-react';
+import { BAND_STYLE_MAP } from '../data/safestepData';
 import { BandSession, BandStyleId } from '../types/safestep';
 import {
   buildParentTrackingUrl,
@@ -10,6 +10,7 @@ import {
 
 interface QrPrintViewProps {
   sessions: BandSession[];
+  onGoToIssue: () => void;
   onShowToast: (type: 'info' | 'success' | 'warning' | 'error', title: string) => void;
 }
 
@@ -17,69 +18,74 @@ interface PrintableCard {
   bandId: string;
   childName: string;
   styleId: BandStyleId;
+  returnPin: string;
+  safeRadiusMeters: number;
   qrUrl: string;
 }
 
-export const QrPrintView: React.FC<QrPrintViewProps> = ({ sessions, onShowToast }) => {
+export const QrPrintView: React.FC<QrPrintViewProps> = ({
+  sessions,
+  onGoToIssue,
+  onShowToast,
+}) => {
   const activeSessions = useMemo(
     () => sessions.filter((s) => s.status === 'active'),
     [sessions]
   );
 
-  const [layoutMode, setLayoutMode] = useState<'single' | 'a4'>('single');
-  const [selectedBandId, setSelectedBandId] = useState<string>(activeSessions[0]?.bandId || '');
-  const [batchCount, setBatchCount] = useState<6 | 12>(6);
+  const [layoutMode, setLayoutMode] = useState<'all' | 'single'>(() =>
+    activeSessions.length > 1 ? 'all' : 'single'
+  );
+  const [selectedBandId, setSelectedBandId] = useState<string>(
+    activeSessions[0]?.bandId || ''
+  );
   const [cards, setCards] = useState<PrintableCard[]>([]);
 
+  // Auto-sync layout and selected child whenever added children change
+  useEffect(() => {
+    if (activeSessions.length === 0) {
+      setSelectedBandId('');
+      return;
+    }
+    if (!activeSessions.some((s) => s.bandId === selectedBandId)) {
+      setSelectedBandId(activeSessions[0].bandId);
+    }
+    if (activeSessions.length > 1) {
+      setLayoutMode('all');
+    }
+  }, [activeSessions, selectedBandId]);
+
   const specs = useMemo(() => {
+    if (activeSessions.length === 0) return [];
+
     if (layoutMode === 'single') {
       const target =
-        activeSessions.find((s) => s.bandId === selectedBandId) || activeSessions[0] || null;
-      if (target) {
-        return [
-          {
-            bandId: target.bandId,
-            childName: target.childName,
-            styleId: target.styleId,
-          },
-        ];
-      }
+        activeSessions.find((s) => s.bandId === selectedBandId) || activeSessions[0];
       return [
         {
-          bandId: createNumericBandId(),
-          childName: 'سوار جديد',
-          styleId: 'midnight' as BandStyleId,
+          bandId: target.bandId,
+          childName: target.childName,
+          styleId: target.styleId,
+          returnPin: target.returnPin,
+          safeRadiusMeters: target.safeRadiusMeters,
         },
       ];
     }
 
-    if (activeSessions.length > 0 && activeSessions.length >= batchCount) {
-      return activeSessions.slice(0, batchCount).map((s) => ({
-        bandId: s.bandId,
-        childName: s.childName,
-        styleId: s.styleId,
-      }));
-    }
-
-    const baseList = activeSessions.map((s) => ({
+    return activeSessions.map((s) => ({
       bandId: s.bandId,
       childName: s.childName,
       styleId: s.styleId,
+      returnPin: s.returnPin,
+      safeRadiusMeters: s.safeRadiusMeters,
     }));
-
-    const styles: BandStyleId[] = ['midnight', 'crimson', 'slate', 'pearl'];
-    while (baseList.length < batchCount) {
-      const idx = baseList.length;
-      baseList.push({
-        bandId: String(400100 + idx),
-        childName: `سوار ${idx + 1}`,
-        styleId: styles[idx % styles.length],
-      });
-    }
-    return baseList;
-  }, [layoutMode, selectedBandId, activeSessions, batchCount]);
+  }, [layoutMode, selectedBandId, activeSessions]);
 
   useEffect(() => {
+    if (specs.length === 0) {
+      setCards([]);
+      return;
+    }
     let cancelled = false;
     Promise.all(
       specs.map(async (item) => {
@@ -108,15 +114,50 @@ export const QrPrintView: React.FC<QrPrintViewProps> = ({ sessions, onShowToast 
       styleId: card.styleId,
       cardType: layoutMode === 'single' ? 'card' : 'sticker',
     });
-    onShowToast('success', 'تم حفظ الصورة بجودة الطباعة');
+    onShowToast('success', `تم حفظ كود ${card.childName} بجودة الطباعة`);
   };
+
+  if (activeSessions.length === 0) {
+    return (
+      <div className="min-h-[100dvh] bg-[#F5F5F7] pt-20 pb-32 px-4 flex items-center justify-center">
+        <div className="ios-glass rounded-[32px] p-8 max-w-sm w-full text-center space-y-5">
+          <div className="w-14 h-14 rounded-2xl bg-[#007AFF]/10 text-[#007AFF] flex items-center justify-center mx-auto">
+            <QrCode className="w-7 h-7" strokeWidth={1.85} />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-[#1D1D1F]">لا يوجد أطفال للطباعة</h2>
+            <p className="text-xs text-[#6E6E73]">
+              أضف طفلاً أو أكثر وستظهر أكوادهم هنا تلقائياً
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onGoToIssue}
+            className="w-full py-3.5 px-5 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-[0_8px_22px_rgba(0,122,255,0.28)] transition-transform active:scale-95"
+          >
+            <Plus className="w-4 h-4" strokeWidth={2.2} />
+            <span>إصدار سوار</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-[100dvh] bg-[#F5F5F7] pt-20 pb-32 px-4">
       <div className="max-w-3xl mx-auto space-y-5">
-        {/* Clean Floating Print Bar */}
+        {/* Clean Floating Synced Print Bar */}
         <div className="no-print ios-glass rounded-[28px] p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="inline-flex items-center p-1 rounded-full bg-[#E5E5EA]/70">
+            <button
+              type="button"
+              onClick={() => setLayoutMode('all')}
+              className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-all tabular-nums ${
+                layoutMode === 'all' ? 'bg-white text-[#1D1D1F] shadow-sm' : 'text-[#6E6E73]'
+              }`}
+            >
+              كل الأطفال ({activeSessions.length})
+            </button>
             <button
               type="button"
               onClick={() => setLayoutMode('single')}
@@ -126,18 +167,9 @@ export const QrPrintView: React.FC<QrPrintViewProps> = ({ sessions, onShowToast 
             >
               بطاقة فردية
             </button>
-            <button
-              type="button"
-              onClick={() => setLayoutMode('a4')}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold transition-all ${
-                layoutMode === 'a4' ? 'bg-white text-[#1D1D1F] shadow-sm' : 'text-[#6E6E73]'
-              }`}
-            >
-              صفحة A4
-            </button>
           </div>
 
-          {layoutMode === 'single' && activeSessions.length > 0 && (
+          {layoutMode === 'single' && (
             <select
               value={selectedBandId || activeSessions[0].bandId}
               onChange={(e) => setSelectedBandId(e.target.value)}
@@ -151,27 +183,8 @@ export const QrPrintView: React.FC<QrPrintViewProps> = ({ sessions, onShowToast 
             </select>
           )}
 
-          {layoutMode === 'a4' && (
-            <div className="inline-flex items-center gap-1.5">
-              {([6, 12] as (6 | 12)[]).map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  onClick={() => setBatchCount(n)}
-                  className={`px-3 py-1.5 rounded-full text-xs font-semibold tabular-nums transition-all ${
-                    batchCount === n
-                      ? 'bg-[#1D1D1F] text-white'
-                      : 'bg-white text-[#6E6E73] border border-[#E5E5EA]'
-                  }`}
-                >
-                  {n}
-                </button>
-              ))}
-            </div>
-          )}
-
           <div className="flex items-center gap-2">
-            {cards[0] && (
+            {layoutMode === 'single' && cards[0] && (
               <button
                 type="button"
                 onClick={() => handleDownload(cards[0])}
@@ -192,13 +205,21 @@ export const QrPrintView: React.FC<QrPrintViewProps> = ({ sessions, onShowToast 
           </div>
         </div>
 
-        {/* Printable Clean White Sheet */}
+        {/* Printable Clean White Sheet Synced with Added Children */}
         <div className="print-only-sheet bg-white rounded-[32px] border border-[#E5E5EA] p-6 sm:p-8 shadow-[0_8px_30px_rgba(0,0,0,0.05)]">
           {layoutMode === 'single' ? (
             <div className="flex justify-center">
               {cards[0] && (
                 <div className="print-card-item w-full max-w-sm border border-[#E5E5EA] rounded-3xl p-6 text-center space-y-4">
-                  <p className="text-xs font-semibold text-[#007AFF]">SafeStep</p>
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#007AFF]">SafeStep</span>
+                    <img
+                      src={(BAND_STYLE_MAP[cards[0].styleId] || BAND_STYLE_MAP.midnight).imageUrl}
+                      alt={cards[0].childName}
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 object-contain mix-blend-multiply"
+                    />
+                  </div>
                   <img
                     src={cards[0].qrUrl}
                     alt={cards[0].bandId}
@@ -207,8 +228,11 @@ export const QrPrintView: React.FC<QrPrintViewProps> = ({ sessions, onShowToast 
                   <div className="space-y-1">
                     <p className="text-lg font-bold text-[#1D1D1F]">{cards[0].childName}</p>
                     <p className="text-xs text-[#6E6E73]">
-                      {BAND_STYLE_MAP[cards[0].styleId].name} •{' '}
+                      {(BAND_STYLE_MAP[cards[0].styleId] || BAND_STYLE_MAP.midnight).name} •{' '}
                       <span className="tabular-nums">{cards[0].bandId}</span>
+                    </p>
+                    <p className="text-[11px] font-semibold text-[#007AFF] tabular-nums">
+                      رمز التسليم: {cards[0].returnPin} • النطاق: {cards[0].safeRadiusMeters} م
                     </p>
                   </div>
                   <p className="text-xs text-[#6E6E73] pt-2 border-t border-[#F5F5F7]">
@@ -218,17 +242,49 @@ export const QrPrintView: React.FC<QrPrintViewProps> = ({ sessions, onShowToast 
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-5">
-              {cards.map((card) => (
-                <div
-                  key={card.bandId}
-                  className="print-card-item relative border border-dashed border-[#C7C7CC] rounded-2xl p-4 text-center space-y-2 bg-white"
-                >
-                  <img src={card.qrUrl} alt={card.bandId} className="w-32 h-32 mx-auto" />
-                  <p className="text-sm font-bold text-[#1D1D1F] truncate">{card.childName}</p>
-                  <p className="text-[11px] text-[#6E6E73] tabular-nums">{card.bandId}</p>
-                </div>
-              ))}
+            <div
+              className={`grid gap-5 ${
+                cards.length === 1
+                  ? 'grid-cols-1 max-w-xs mx-auto'
+                  : cards.length === 2
+                  ? 'grid-cols-1 sm:grid-cols-2'
+                  : 'grid-cols-2 sm:grid-cols-3'
+              }`}
+            >
+              {cards.map((card) => {
+                const style = BAND_STYLE_MAP[card.styleId] || BAND_STYLE_MAP.midnight;
+                return (
+                  <div
+                    key={card.bandId}
+                    className="print-card-item relative border border-dashed border-[#C7C7CC] rounded-2xl p-4 text-center space-y-2.5 bg-white flex flex-col items-center"
+                  >
+                    <div className="w-full flex items-center justify-between px-1">
+                      <span className="text-[10px] font-bold text-[#007AFF]">SafeStep</span>
+                      <img
+                        src={style.imageUrl}
+                        alt={style.name}
+                        referrerPolicy="no-referrer"
+                        className="w-8 h-8 object-contain mix-blend-multiply"
+                      />
+                    </div>
+                    <img src={card.qrUrl} alt={card.bandId} className="w-36 h-36 mx-auto" />
+                    <div className="space-y-0.5 w-full">
+                      <p className="text-sm font-bold text-[#1D1D1F] truncate">{card.childName}</p>
+                      <p className="text-[11px] text-[#6E6E73] tabular-nums">
+                        {card.bandId} • رمز {card.returnPin}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDownload(card)}
+                      className="no-print mt-1 px-3 py-1 rounded-full bg-[#F5F5F7] hover:bg-[#E5E5EA] text-[#1D1D1F] text-[10px] font-semibold inline-flex items-center gap-1 transition-colors"
+                    >
+                      <Download className="w-3 h-3 text-[#007AFF]" strokeWidth={2} />
+                      <span>حفظ PNG</span>
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

@@ -8,6 +8,7 @@ export interface BandStyle {
   color: string;
   accent: string;
   ring: string;
+  imageUrl: string;
 }
 
 export interface GpsPoint {
@@ -24,6 +25,7 @@ export interface CalibrationState {
   lngBias: number;
   anchoredPoint: GpsPoint | null;
   calibratedAt: number;
+  safeConfirmedAt?: number;
   version: number;
 }
 

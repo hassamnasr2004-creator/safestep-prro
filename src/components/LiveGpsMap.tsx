@@ -1,23 +1,61 @@
-import React, { useEffect, useRef, useState } from 'react';
-import L from 'leaflet';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  APILoadingStatus,
+  APIProvider,
+  AdvancedMarker,
+  Circle,
+  ColorScheme,
+  Map as GoogleMap,
+  MapMouseEvent,
+  Polyline,
+  useApiLoadingStatus,
+  useMap,
+} from '@vis.gl/react-google-maps';
+import {
+  Box,
   CheckCircle2,
   Crosshair,
   DoorOpen,
+  Eye,
+  EyeOff,
+  Landmark,
   LocateFixed,
+  Map as MapIcon,
+  MapPin,
   Minus,
+  Mountain,
   Navigation,
   Plus,
+  Satellite,
+  ShieldCheck,
 } from 'lucide-react';
 import { BAND_STYLE_MAP } from '../data/safestepData';
 import { BandStyleId, ExitGatePoint, GpsPoint } from '../types/safestep';
-import { computeBearingDegrees, formatDistanceArabic } from '../utils/geo';
+import {
+  computeBearingDegrees,
+  formatDistanceArabic,
+  haversineMeters,
+  isHighAccuracy,
+  offsetMeters,
+} from '../utils/geo';
+
+export interface ChildMapMarker {
+  bandId: string;
+  childName: string;
+  styleId: BandStyleId;
+  pos: GpsPoint;
+  distanceMeters: number | null;
+  isAlertActive: boolean;
+  isSelected: boolean;
+}
 
 interface LiveGpsMapProps {
   parentPos: GpsPoint | null;
   childPos: GpsPoint | null;
   childName?: string;
   childStyleId?: BandStyleId;
+  childrenMarkers?: ChildMapMarker[];
+  onSelectChild?: (bandId: string) => void;
   safeRadiusMeters: number;
   distanceMeters: number | null;
   isAlertActive: boolean;
@@ -26,24 +64,313 @@ interface LiveGpsMapProps {
   canAddGate?: boolean;
   onAddExitGate?: (lat: number, lng: number) => void;
   onCalibrateNow?: () => void;
+  onRefreshGps?: () => void;
+  onSetManualLocation?: (lat: number, lng: number) => void;
   onArrivedAtChild?: () => void;
 }
 
-const DEFAULT_FALLBACK_CENTER: [number, number] = [30.0292, 31.4085];
+type MapStyleMode = 'roadmap' | 'hybrid' | 'terrain';
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+const DEFAULT_FALLBACK_CENTER: google.maps.LatLngLiteral = {
+  lat: 30.0292,
+  lng: 31.4085,
+};
+
+const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
+const GOOGLE_MAPS_LIBRARIES: string[] = ['marker'];
+const ATTRIBUTION_IDS: string[] = ['gmp_mcp_codeassist_v1_aistudio'];
+
+const CLEAN_ROADMAP_ID = 'safestep_clean_roadmap';
+const CLEAN_TERRAIN_ID = 'safestep_clean_terrain';
+
+const HIDE_LANDMARKS_ROADMAP_STYLES: google.maps.MapTypeStyle[] = [
+  { featureType: 'poi', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi.business', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi.attraction', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi.government', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi.medical', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi.place_of_worship', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi.school', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi.sports_complex', stylers: [{ visibility: 'off' }] },
+  { featureType: 'transit', stylers: [{ visibility: 'off' }] },
+  {
+    featureType: 'landscape.man_made',
+    elementType: 'labels',
+    stylers: [{ visibility: 'off' }],
+  },
+  {
+    featureType: 'administrative.land_parcel',
+    elementType: 'labels',
+    stylers: [{ visibility: 'off' }],
+  },
+  {
+    featureType: 'administrative.neighborhood',
+    elementType: 'labels',
+    stylers: [{ visibility: 'off' }],
+  },
+];
+
+const HIDE_LANDMARKS_TERRAIN_STYLES: google.maps.MapTypeStyle[] = [
+  ...HIDE_LANDMARKS_ROADMAP_STYLES,
+  {
+    featureType: 'landscape.natural',
+    elementType: 'geometry',
+    stylers: [{ color: '#e9f2e6' }],
+  },
+  {
+    featureType: 'poi.park',
+    elementType: 'geometry',
+    stylers: [{ visibility: 'on' }, { color: '#dcebd5' }],
+  },
+  {
+    featureType: 'poi.park',
+    elementType: 'labels',
+    stylers: [{ visibility: 'off' }],
+  },
+];
+
+interface MapBridgeProps {
+  parentPos: GpsPoint | null;
+  childPos: GpsPoint | null;
+  guidanceActive: boolean;
+  is3DView: boolean;
+  mapTypeId: MapStyleMode;
+  hideLandmarks: boolean;
+  onMapReady: (map: google.maps.Map | null) => void;
 }
+
+const MapCameraAndStatusBridge: React.FC<MapBridgeProps> = ({
+  parentPos,
+  childPos,
+  guidanceActive,
+  is3DView,
+  mapTypeId,
+  hideLandmarks,
+  onMapReady,
+}) => {
+  const map = useMap();
+  const loadingStatus = useApiLoadingStatus();
+  const centeredStateRef = useRef<{
+    hasCentered: boolean;
+    accuracy: number;
+    lat: number;
+    lng: number;
+  }>({ hasCentered: false, accuracy: Infinity, lat: 0, lng: 0 });
+  const userDraggedRef = useRef(false);
+  const customTypesRegisteredRef = useRef(false);
+
+  useEffect(() => {
+    onMapReady(map);
+    if (!map) return;
+    const dragListener = map.addListener('dragstart', () => {
+      userDraggedRef.current = true;
+    });
+    return () => {
+      dragListener.remove();
+      onMapReady(null);
+    };
+  }, [map, onMapReady]);
+
+  // Tier 2 API loading auth-failure detection
+  useEffect(() => {
+    if (loadingStatus === APILoadingStatus.AUTH_FAILURE) {
+      window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+    }
+  }, [loadingStatus]);
+
+  // Register custom clean map types (no POIs / landmarks) once and switch smoothly without remounting
+  useEffect(() => {
+    if (!map) return;
+
+    if (!customTypesRegisteredRef.current && typeof google !== 'undefined' && google.maps?.StyledMapType) {
+      const cleanRoadmap = new google.maps.StyledMapType(HIDE_LANDMARKS_ROADMAP_STYLES, {
+        name: 'خريطة بدون معالم',
+      });
+      const cleanTerrain = new google.maps.StyledMapType(HIDE_LANDMARKS_TERRAIN_STYLES, {
+        name: 'تضاريس بدون معالم',
+      });
+      map.mapTypes.set(CLEAN_ROADMAP_ID, cleanRoadmap);
+      map.mapTypes.set(CLEAN_TERRAIN_ID, cleanTerrain);
+      customTypesRegisteredRef.current = true;
+    }
+
+    if (hideLandmarks) {
+      if (mapTypeId === 'hybrid') {
+        map.setMapTypeId('satellite');
+      } else if (mapTypeId === 'terrain' && customTypesRegisteredRef.current) {
+        map.setMapTypeId(CLEAN_TERRAIN_ID);
+      } else if (customTypesRegisteredRef.current) {
+        map.setMapTypeId(CLEAN_ROADMAP_ID);
+      } else {
+        map.setMapTypeId(mapTypeId);
+      }
+    } else {
+      map.setMapTypeId(mapTypeId);
+    }
+  }, [map, mapTypeId, hideLandmarks]);
+
+  // Smoothly apply 3D tilt perspective on the vector map
+  useEffect(() => {
+    if (!map) return;
+    map.setTilt(is3DView ? 45 : 0);
+  }, [map, is3DView]);
+
+  // Auto-center on first real GPS lock AND automatically re-center whenever GPS upgrades from coarse to true location
+  useEffect(() => {
+    if (!map) return;
+    const target = parentPos || childPos;
+    if (!target || !Number.isFinite(target.lat) || !Number.isFinite(target.lng)) return;
+
+    const prev = centeredStateRef.current;
+    const movedMeters = prev.hasCentered ? haversineMeters(prev, target) : Infinity;
+    const upgradedFromCoarse = prev.hasCentered && prev.accuracy > 45 && target.accuracy <= 35;
+    const majorRealCorrection =
+      prev.hasCentered &&
+      !userDraggedRef.current &&
+      movedMeters > 40 &&
+      target.accuracy <= prev.accuracy + 15;
+
+    if (!prev.hasCentered || upgradedFromCoarse || majorRealCorrection) {
+      centeredStateRef.current = {
+        hasCentered: true,
+        accuracy: target.accuracy,
+        lat: target.lat,
+        lng: target.lng,
+      };
+      map.panTo({ lat: target.lat, lng: target.lng });
+      map.setZoom(target.accuracy <= 40 ? 19 : 17);
+    }
+  }, [map, parentPos, childPos]);
+
+  // Auto-zoom cleanly onto both pins when entering guidance mode ("الرجوع للطفل")
+  useEffect(() => {
+    if (!map || !guidanceActive) return;
+
+    if (parentPos && childPos) {
+      const bounds = new google.maps.LatLngBounds();
+      bounds.extend({ lat: parentPos.lat, lng: parentPos.lng });
+      bounds.extend({ lat: childPos.lat, lng: childPos.lng });
+      map.fitBounds(bounds, { top: 140, bottom: 140, left: 72, right: 72 });
+
+      const listener = map.addListener('idle', () => {
+        const z = map.getZoom();
+        if (typeof z === 'number' && z > 20) {
+          map.setZoom(20);
+        }
+        listener.remove();
+      });
+      return () => {
+        listener.remove();
+      };
+    }
+
+    if (childPos) {
+      map.panTo({ lat: childPos.lat, lng: childPos.lng });
+      map.setZoom(19);
+    }
+  }, [map, guidanceActive, parentPos, childPos]);
+
+  return null;
+};
+
+interface GuidancePolylineProps {
+  parentPos: GpsPoint;
+  childPos: GpsPoint;
+  isAlertActive: boolean;
+  guidanceActive: boolean;
+}
+
+const LiveConnectionPolyline: React.FC<GuidancePolylineProps> = ({
+  parentPos,
+  childPos,
+  isAlertActive,
+  guidanceActive,
+}) => {
+  const polylineRef = useRef<google.maps.Polyline | null>(null);
+
+  const path = useMemo<google.maps.LatLngLiteral[]>(
+    () => [
+      { lat: parentPos.lat, lng: parentPos.lng },
+      { lat: childPos.lat, lng: childPos.lng },
+    ],
+    [parentPos.lat, parentPos.lng, childPos.lat, childPos.lng]
+  );
+
+  // Smooth flowing dash animation along guidance path when "الرجوع للطفل" is active
+  useEffect(() => {
+    if (!guidanceActive) return;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) return;
+
+    let step = 0;
+    const timer = window.setInterval(() => {
+      const line = polylineRef.current;
+      if (!line) return;
+      step = (step + 1) % 20;
+      const icons = line.get('icons') as google.maps.IconSequence[] | undefined;
+      if (icons && icons.length > 0) {
+        icons[0].offset = `${step * 5}%`;
+        line.set('icons', icons);
+      }
+    }, 80);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [guidanceActive]);
+
+  const guidanceIcons = useMemo<google.maps.IconSequence[] | undefined>(() => {
+    if (!guidanceActive) return undefined;
+    return [
+      {
+        icon: {
+          path: 'M 0,-1 0,1',
+          strokeOpacity: 0.95,
+          strokeColor: '#007AFF',
+          strokeWeight: 4.5,
+          scale: 3.5,
+        },
+        offset: '0%',
+        repeat: '18px',
+      },
+    ];
+  }, [guidanceActive]);
+
+  return (
+    <>
+      <Polyline
+        path={path}
+        geodesic={true}
+        clickable={false}
+        strokeColor="#FFFFFF"
+        strokeOpacity={0.7}
+        strokeWeight={guidanceActive ? 9 : 7}
+        zIndex={145}
+      />
+      <Polyline
+        ref={polylineRef}
+        path={path}
+        geodesic={true}
+        clickable={false}
+        strokeColor={guidanceActive ? '#007AFF' : isAlertActive ? '#FF3B30' : '#007AFF'}
+        strokeOpacity={guidanceActive ? 0 : 0.9}
+        strokeWeight={guidanceActive ? 4.5 : 3.8}
+        icons={guidanceIcons}
+        zIndex={150}
+      />
+    </>
+  );
+};
 
 export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
   parentPos,
   childPos,
   childName,
   childStyleId = 'midnight',
+  childrenMarkers,
+  onSelectChild,
   safeRadiusMeters,
   distanceMeters,
   isAlertActive,
@@ -52,381 +379,414 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
   canAddGate = false,
   onAddExitGate,
   onCalibrateNow,
+  onRefreshGps,
+  onSetManualLocation,
   onArrivedAtChild,
 }) => {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const parentMarkerRef = useRef<L.Marker | null>(null);
-  const childMarkerRef = useRef<L.Marker | null>(null);
-  const lineRef = useRef<L.Polyline | null>(null);
-  const arrowMarkerRef = useRef<L.Marker | null>(null);
-  const distanceMarkerRef = useRef<L.Marker | null>(null);
-  const safeCircleRef = useRef<L.Circle | null>(null);
-  const gateLayerRef = useRef<L.LayerGroup | null>(null);
-  const hasCenteredRef = useRef(false);
-
+  const mapRef = useRef<google.maps.Map | null>(null);
   const [placingGate, setPlacingGate] = useState(false);
-  const placingGateRef = useRef(false);
-  const onAddExitGateRef = useRef(onAddExitGate);
+  const [pickingMyLocation, setPickingMyLocation] = useState(false);
+  const [mapTypeId, setMapTypeId] = useState<MapStyleMode>('roadmap');
+  const [is3DView, setIs3DView] = useState(false);
+  const [hideLandmarks, setHideLandmarks] = useState(false);
 
-  useEffect(() => {
-    placingGateRef.current = placingGate;
-  }, [placingGate]);
-
-  useEffect(() => {
-    onAddExitGateRef.current = onAddExitGate;
-  }, [onAddExitGate]);
-
-  // Initialize Leaflet map once
-  useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
-
-    const map = L.map(containerRef.current, {
-      center: DEFAULT_FALLBACK_CENTER,
-      zoom: 17,
-      zoomControl: false,
-      attributionControl: true,
-    });
-
-    const primaryTiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxNativeZoom: 19,
-      maxZoom: 22,
-      attribution: '&copy; OSM',
-    }).addTo(map);
-
-    let fallbackLoaded = false;
-    primaryTiles.on('tileerror', () => {
-      if (fallbackLoaded || !mapRef.current) return;
-      fallbackLoaded = true;
-      L.tileLayer(
-        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
-        {
-          maxNativeZoom: 19,
-          maxZoom: 22,
-          attribution: '&copy; Esri',
-        }
-      ).addTo(map);
-    });
-
-    gateLayerRef.current = L.layerGroup().addTo(map);
-
-    map.on('click', (e: L.LeafletMouseEvent) => {
-      if (placingGateRef.current && onAddExitGateRef.current) {
-        onAddExitGateRef.current(e.latlng.lat, e.latlng.lng);
-        setPlacingGate(false);
-      }
-    });
-
+  const handleMapReady = useCallback((map: google.maps.Map | null) => {
     mapRef.current = map;
-
-    return () => {
-      map.remove();
-      mapRef.current = null;
-      parentMarkerRef.current = null;
-      childMarkerRef.current = null;
-      lineRef.current = null;
-      arrowMarkerRef.current = null;
-      distanceMarkerRef.current = null;
-      safeCircleRef.current = null;
-      gateLayerRef.current = null;
-      hasCenteredRef.current = false;
-    };
   }, []);
 
-  // Auto-zoom cleanly onto both pins when entering guidance mode ("الرجوع للطفل")
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !guidanceActive) return;
-    if (parentPos && childPos) {
-      const bounds = L.latLngBounds(
-        [parentPos.lat, parentPos.lng],
-        [childPos.lat, childPos.lng]
+  // Build unified list of all active children to display on the Google Map
+  const renderedChildren = useMemo(() => {
+    const rawList: ChildMapMarker[] =
+      childrenMarkers && childrenMarkers.length > 0
+        ? childrenMarkers
+        : childPos && childName
+        ? [
+            {
+              bandId: 'primary-child',
+              childName,
+              styleId: childStyleId,
+              pos: childPos,
+              distanceMeters,
+              isAlertActive,
+              isSelected: true,
+            },
+          ]
+        : [];
+
+    // Spread co-located markers gently (~2m visually) so every child pin & name is clearly visible
+    return rawList.map((item, idx) => {
+      if (rawList.length <= 1) {
+        return { ...item, displayPos: { lat: item.pos.lat, lng: item.pos.lng } };
+      }
+
+      const closeSiblings = rawList.filter(
+        (other) => haversineMeters(item.pos, other.pos) < 1.8
       );
-      map.fitBounds(bounds.pad(0.45), { maxZoom: 20, animate: true });
-    } else if (childPos) {
-      map.setView([childPos.lat, childPos.lng], 19, { animate: true });
-    }
-  }, [guidanceActive, parentPos, childPos]);
-
-  // Update Parent Pin & Safe Zone Circle
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
-    if (!parentPos) {
-      if (parentMarkerRef.current) {
-        parentMarkerRef.current.remove();
-        parentMarkerRef.current = null;
+      if (closeSiblings.length <= 1) {
+        return { ...item, displayPos: { lat: item.pos.lat, lng: item.pos.lng } };
       }
-      if (safeCircleRef.current) {
-        safeCircleRef.current.remove();
-        safeCircleRef.current = null;
-      }
-      return;
-    }
 
-    const latLng: [number, number] = [parentPos.lat, parentPos.lng];
-
-    const parentHtml = `
-      <div style="position:relative;display:flex;flex-direction:column;align-items:center;pointer-events:none;">
-        <div style="position:relative;width:22px;height:22px;display:flex;align-items:center;justify-content:center;">
-          <span class="ios-parent-pulse" style="position:absolute;inset:0;border-radius:9999px;background:rgba(0,122,255,0.35);"></span>
-          <span style="position:relative;width:16px;height:16px;border-radius:9999px;background:#007AFF;border:3px solid #FFFFFF;box-shadow:0 3px 10px rgba(0,122,255,0.45);"></span>
-        </div>
-        <span style="margin-top:4px;padding:2px 8px;border-radius:9999px;background:rgba(255,255,255,0.92);color:#1D1D1F;font-size:11px;font-weight:600;white-space:nowrap;box-shadow:0 2px 10px rgba(0,0,0,0.08);">موقعي</span>
-      </div>
-    `;
-
-    const icon = L.divIcon({
-      html: parentHtml,
-      className: '',
-      iconSize: [72, 48],
-      iconAnchor: [36, 11],
-    });
-
-    if (!parentMarkerRef.current) {
-      parentMarkerRef.current = L.marker(latLng, { icon, zIndexOffset: 200 }).addTo(map);
-    } else {
-      parentMarkerRef.current.setLatLng(latLng);
-      parentMarkerRef.current.setIcon(icon);
-    }
-
-    const circleColor = isAlertActive ? '#FF3B30' : '#007AFF';
-    if (!safeCircleRef.current) {
-      safeCircleRef.current = L.circle(latLng, {
-        radius: safeRadiusMeters,
-        color: circleColor,
-        weight: 1.5,
-        opacity: 0.45,
-        fillColor: circleColor,
-        fillOpacity: 0.08,
-      }).addTo(map);
-    } else {
-      safeCircleRef.current.setLatLng(latLng);
-      safeCircleRef.current.setRadius(safeRadiusMeters);
-      safeCircleRef.current.setStyle({
-        color: circleColor,
-        fillColor: circleColor,
-      });
-    }
-
-    if (!hasCenteredRef.current) {
-      hasCenteredRef.current = true;
-      map.setView(latLng, 19, { animate: true });
-    }
-  }, [parentPos, safeRadiusMeters, isAlertActive]);
-
-  // Update Child Pin
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
-    if (!childPos || !childName) {
-      if (childMarkerRef.current) {
-        childMarkerRef.current.remove();
-        childMarkerRef.current = null;
-      }
-      return;
-    }
-
-    const latLng: [number, number] = [childPos.lat, childPos.lng];
-    const style = BAND_STYLE_MAP[childStyleId] || BAND_STYLE_MAP.midnight;
-    const badgeColor = isAlertActive ? '#FF3B30' : style.color;
-    const initial = escapeHtml(childName.trim().charAt(0) || 'ط');
-    const safeName = escapeHtml(childName);
-
-    const childHtml = `
-      <div style="position:relative;display:flex;flex-direction:column;align-items:center;pointer-events:none;">
-        <div style="width:36px;height:36px;border-radius:9999px;background:${badgeColor};border:3px solid #FFFFFF;color:${badgeColor === '#E5E5EA' ? '#1D1D1F' : '#FFFFFF'};display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:700;box-shadow:0 6px 18px rgba(0,0,0,0.18);">
-          ${initial}
-        </div>
-        <span style="margin-top:4px;padding:2px 9px;border-radius:9999px;background:rgba(255,255,255,0.95);color:${isAlertActive ? '#FF3B30' : '#1D1D1F'};font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 3px 12px rgba(0,0,0,0.1);">${safeName}</span>
-      </div>
-    `;
-
-    const icon = L.divIcon({
-      html: childHtml,
-      className: '',
-      iconSize: [96, 62],
-      iconAnchor: [48, 18],
-    });
-
-    if (!childMarkerRef.current) {
-      childMarkerRef.current = L.marker(latLng, { icon, zIndexOffset: 300 }).addTo(map);
-    } else {
-      childMarkerRef.current.setLatLng(latLng);
-      childMarkerRef.current.setIcon(icon);
-    }
-
-    if (!hasCenteredRef.current) {
-      hasCenteredRef.current = true;
-      map.setView(latLng, 19, { animate: true });
-    }
-  }, [childPos, childName, childStyleId, isAlertActive]);
-
-  // Update Connection Line, Directional Guidance Arrow, & Distance Pill
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-
-    if (!parentPos || !childPos || distanceMeters === null) {
-      if (lineRef.current) {
-        lineRef.current.remove();
-        lineRef.current = null;
-      }
-      if (distanceMarkerRef.current) {
-        distanceMarkerRef.current.remove();
-        distanceMarkerRef.current = null;
-      }
-      if (arrowMarkerRef.current) {
-        arrowMarkerRef.current.remove();
-        arrowMarkerRef.current = null;
-      }
-      return;
-    }
-
-    const pts: [number, number][] = [
-      [parentPos.lat, parentPos.lng],
-      [childPos.lat, childPos.lng],
-    ];
-    const strokeColor = guidanceActive
-      ? '#007AFF'
-      : isAlertActive
-      ? '#FF3B30'
-      : '#007AFF';
-
-    if (lineRef.current) {
-      lineRef.current.remove();
-    }
-    lineRef.current = L.polyline(pts, {
-      color: strokeColor,
-      weight: guidanceActive ? 4.5 : 3,
-      opacity: guidanceActive ? 0.92 : 0.78,
-      dashArray: guidanceActive ? '10 8' : undefined,
-      className: guidanceActive ? 'guidance-path-animated' : '',
-      lineCap: 'round',
-    }).addTo(map);
-
-    const midLat = (parentPos.lat + childPos.lat) / 2;
-    const midLng = (parentPos.lng + childPos.lng) / 2;
-    const distLabel = formatDistanceArabic(distanceMeters);
-
-    const pillHtml = `
-      <div style="display:inline-flex;align-items:center;justify-content:center;padding:3px 10px;border-radius:9999px;background:${isAlertActive && !guidanceActive ? '#FF3B30' : 'rgba(255,255,255,0.95)'};color:${isAlertActive && !guidanceActive ? '#FFFFFF' : '#1D1D1F'};font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,0.12);border:1px solid ${isAlertActive && !guidanceActive ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.06)'};font-variant-numeric:tabular-nums;">
-        ${distLabel}
-      </div>
-    `;
-
-    const distIcon = L.divIcon({
-      html: pillHtml,
-      className: '',
-      iconSize: [70, 26],
-      iconAnchor: [35, 13],
-    });
-
-    if (!distanceMarkerRef.current) {
-      distanceMarkerRef.current = L.marker([midLat, midLng], {
-        icon: distIcon,
-        interactive: false,
-        zIndexOffset: 250,
-      }).addTo(map);
-    } else {
-      distanceMarkerRef.current.setLatLng([midLat, midLng]);
-      distanceMarkerRef.current.setIcon(distIcon);
-    }
-
-    // Directional Arrow pointing from Parent toward Child when guidanceActive
-    if (guidanceActive && distanceMeters >= 1) {
-      const bearing = computeBearingDegrees(parentPos, childPos);
-      // Place arrow 72% of the way toward the child so it clearly points into the target
-      const arrowLat = parentPos.lat + (childPos.lat - parentPos.lat) * 0.72;
-      const arrowLng = parentPos.lng + (childPos.lng - parentPos.lng) * 0.72;
-
-      const arrowHtml = `
-        <div style="width:28px;height:28px;border-radius:9999px;background:#007AFF;border:2.5px solid #FFFFFF;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 14px rgba(0,122,255,0.42);transform:rotate(${bearing}deg);">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 19V5" />
-            <path d="M5 12l7-7 7 7" />
-          </svg>
-        </div>
-      `;
-
-      const arrowIcon = L.divIcon({
-        html: arrowHtml,
-        className: '',
-        iconSize: [28, 28],
-        iconAnchor: [14, 14],
-      });
-
-      if (!arrowMarkerRef.current) {
-        arrowMarkerRef.current = L.marker([arrowLat, arrowLng], {
-          icon: arrowIcon,
-          interactive: false,
-          zIndexOffset: 280,
-        }).addTo(map);
-      } else {
-        arrowMarkerRef.current.setLatLng([arrowLat, arrowLng]);
-        arrowMarkerRef.current.setIcon(arrowIcon);
-      }
-    } else if (arrowMarkerRef.current) {
-      arrowMarkerRef.current.remove();
-      arrowMarkerRef.current = null;
-    }
-  }, [parentPos, childPos, distanceMeters, isAlertActive, guidanceActive]);
-
-  // Update Clean Minimal Exit Gate Pins
-  useEffect(() => {
-    const group = gateLayerRef.current;
-    if (!group) return;
-    group.clearLayers();
-
-    exitGates.forEach((gate) => {
-      const gateHtml = `
-        <div style="display:flex;align-items:center;gap:4px;padding:3px 8px;border-radius:9999px;background:rgba(255,255,255,0.88);border:1px solid rgba(255,149,0,0.35);color:#1D1D1F;font-size:10px;font-weight:600;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.07);">
-          <span style="width:6px;height:6px;border-radius:9999px;background:#FF9500;display:inline-block;"></span>
-          <span>${escapeHtml(gate.name)}</span>
-        </div>
-      `;
-      const icon = L.divIcon({
-        html: gateHtml,
-        className: '',
-        iconSize: [76, 24],
-        iconAnchor: [38, 12],
-      });
-      L.marker([gate.lat, gate.lng], { icon, interactive: false, zIndexOffset: 100 }).addTo(group);
-    });
-  }, [exitGates]);
-
-  const handleRecenter = () => {
-    const map = mapRef.current;
-    if (!map) return;
-    if (parentPos && childPos) {
-      const bounds = L.latLngBounds(
-        [parentPos.lat, parentPos.lng],
-        [childPos.lat, childPos.lng]
+      const posInGroup = closeSiblings.findIndex((s) => s.bandId === item.bandId);
+      const angle = (2 * Math.PI * posInGroup) / closeSiblings.length - Math.PI / 4;
+      const spreadDist = 2.0 + (idx % 2) * 0.4;
+      const shifted = offsetMeters(
+        item.pos,
+        Math.cos(angle) * spreadDist,
+        Math.sin(angle) * spreadDist
       );
-      map.fitBounds(bounds.pad(0.45), { maxZoom: 20, animate: true });
-    } else if (parentPos) {
-      map.setView([parentPos.lat, parentPos.lng], 19, { animate: true });
-    } else if (childPos) {
-      map.setView([childPos.lat, childPos.lng], 19, { animate: true });
-    }
-  };
+      return { ...item, displayPos: shifted };
+    });
+  }, [childrenMarkers, childPos, childName, childStyleId, distanceMeters, isAlertActive]);
 
-  const handleCalibrateAndCenter = () => {
+  const handleMapClick = useCallback(
+    (ev: MapMouseEvent) => {
+      const latLng = ev.detail.latLng;
+      if (!latLng) return;
+
+      if (pickingMyLocation && onSetManualLocation) {
+        onSetManualLocation(latLng.lat, latLng.lng);
+        setPickingMyLocation(false);
+        mapRef.current?.panTo({ lat: latLng.lat, lng: latLng.lng });
+        mapRef.current?.setZoom(19);
+        return;
+      }
+
+      if (placingGate && onAddExitGate) {
+        onAddExitGate(latLng.lat, latLng.lng);
+        setPlacingGate(false);
+      }
+    },
+    [pickingMyLocation, onSetManualLocation, placingGate, onAddExitGate]
+  );
+
+  const handleRecenter = useCallback(() => {
+    onRefreshGps?.();
+    const map = mapRef.current;
+    if (!map) return;
+
+    const points: google.maps.LatLngLiteral[] = [];
+    if (parentPos) points.push({ lat: parentPos.lat, lng: parentPos.lng });
+    renderedChildren.forEach((c) => points.push(c.displayPos));
+
+    if (points.length >= 2) {
+      const bounds = new google.maps.LatLngBounds();
+      points.forEach((p) => bounds.extend(p));
+      map.fitBounds(bounds, { top: 140, bottom: 140, left: 72, right: 72 });
+
+      const listener = map.addListener('idle', () => {
+        const z = map.getZoom();
+        if (typeof z === 'number' && z > 20) {
+          map.setZoom(20);
+        }
+        listener.remove();
+      });
+    } else if (points.length === 1) {
+      map.panTo(points[0]);
+      map.setZoom(19);
+    }
+  }, [parentPos, renderedChildren, onRefreshGps]);
+
+  const handleZoomIn = useCallback(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const current = map.getZoom() ?? 18;
+    map.setZoom(Math.min(22, current + 1));
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const current = map.getZoom() ?? 18;
+    map.setZoom(Math.max(3, current - 1));
+  }, []);
+
+  const handleCalibrateAndCenter = useCallback(() => {
     onCalibrateNow?.();
     handleRecenter();
-  };
+  }, [onCalibrateNow, handleRecenter]);
 
   const bearingDeg =
     parentPos && childPos ? computeBearingDegrees(parentPos, childPos) : 0;
 
+  const showAccuracyHalo =
+    parentPos &&
+    Number.isFinite(parentPos.accuracy) &&
+    parentPos.accuracy > 1.5 &&
+    parentPos.accuracy <= 50;
+
+  const midPoint =
+    parentPos && childPos
+      ? {
+          lat: (parentPos.lat + childPos.lat) / 2,
+          lng: (parentPos.lng + childPos.lng) / 2,
+        }
+      : null;
+
+  const arrowPoint =
+    parentPos && childPos && guidanceActive && distanceMeters !== null && distanceMeters >= 1
+      ? {
+          lat: parentPos.lat + (childPos.lat - parentPos.lat) * 0.72,
+          lng: parentPos.lng + (childPos.lng - parentPos.lng) * 0.72,
+        }
+      : null;
+
   return (
     <div className="relative w-full h-full">
       <div
-        ref={containerRef}
-        className={`relative z-0 isolate w-full h-full ${placingGate ? 'cursor-crosshair' : ''}`}
-      />
+        className={`relative z-0 isolate w-full h-full ${
+          placingGate || pickingMyLocation ? 'cursor-crosshair' : ''
+        }`}
+      >
+        <APIProvider
+          apiKey={GOOGLE_MAPS_API_KEY}
+          libraries={GOOGLE_MAPS_LIBRARIES}
+          language="ar"
+          region="EG"
+        >
+          <GoogleMap
+            mapId="DEMO_MAP_ID"
+            internalUsageAttributionIds={ATTRIBUTION_IDS}
+            defaultCenter={DEFAULT_FALLBACK_CENTER}
+            defaultZoom={17}
+            colorScheme={ColorScheme.LIGHT}
+            gestureHandling="greedy"
+            disableDefaultUI={true}
+            clickableIcons={false}
+            onClick={handleMapClick}
+            style={{ width: '100%', height: '100%' }}
+            className="w-full h-full"
+          >
+            <MapCameraAndStatusBridge
+              parentPos={parentPos}
+              childPos={childPos || renderedChildren[0]?.pos || null}
+              guidanceActive={guidanceActive}
+              is3DView={is3DView}
+              mapTypeId={mapTypeId}
+              hideLandmarks={hideLandmarks}
+              onMapReady={handleMapReady}
+            />
+
+            {/* Subtle GPS Accuracy Aura around Parent */}
+            {showAccuracyHalo && parentPos && (
+              <Circle
+                center={{ lat: parentPos.lat, lng: parentPos.lng }}
+                radius={parentPos.accuracy}
+                strokeColor="#007AFF"
+                strokeOpacity={0.18}
+                strokeWeight={1}
+                fillColor="#007AFF"
+                fillOpacity={0.05}
+                clickable={false}
+                zIndex={30}
+              />
+            )}
+
+            {/* Outer Soft Safe-Zone Halo */}
+            {parentPos && (
+              <Circle
+                center={{ lat: parentPos.lat, lng: parentPos.lng }}
+                radius={safeRadiusMeters + 1.2}
+                strokeColor={isAlertActive ? '#FF3B30' : '#34C759'}
+                strokeOpacity={0.22}
+                strokeWeight={4}
+                fillOpacity={0}
+                clickable={false}
+                zIndex={45}
+              />
+            )}
+
+            {/* Primary Safe Zone Boundary Circle around Parent */}
+            {parentPos && (
+              <Circle
+                center={{ lat: parentPos.lat, lng: parentPos.lng }}
+                radius={safeRadiusMeters}
+                strokeColor={isAlertActive ? '#FF3B30' : '#007AFF'}
+                strokeOpacity={0.62}
+                strokeWeight={2}
+                fillColor={isAlertActive ? '#FF3B30' : '#007AFF'}
+                fillOpacity={mapTypeId === 'hybrid' ? 0.14 : 0.08}
+                clickable={false}
+                zIndex={50}
+              />
+            )}
+
+            {/* Live Connection / Animated Guidance Polyline */}
+            {parentPos && childPos && distanceMeters !== null && (
+              <LiveConnectionPolyline
+                parentPos={parentPos}
+                childPos={childPos}
+                isAlertActive={isAlertActive}
+                guidanceActive={guidanceActive}
+              />
+            )}
+
+            {/* Refined Exit Gate Markers */}
+            {exitGates.map((gate) => (
+              <AdvancedMarker
+                key={gate.id}
+                position={{ lat: gate.lat, lng: gate.lng }}
+                anchorLeft="-50%"
+                anchorTop="-50%"
+                zIndex={100}
+              >
+                <div className="pointer-events-none flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full bg-white/95 border border-[#FF9500]/45 text-[#1D1D1F] text-[10px] font-bold whitespace-nowrap shadow-[0_4px_12px_rgba(0,0,0,0.12)]">
+                  <span className="w-4 h-4 rounded-full bg-[#FF9500]/15 text-[#FF9500] flex items-center justify-center">
+                    <DoorOpen className="w-2.5 h-2.5" strokeWidth={2.4} />
+                  </span>
+                  <span>{gate.name}</span>
+                </div>
+              </AdvancedMarker>
+            ))}
+
+            {/* Upgraded Apple Find My Parent Live Pin ("موقعي") */}
+            {parentPos && (
+              <AdvancedMarker
+                position={{ lat: parentPos.lat, lng: parentPos.lng }}
+                anchorLeft="-50%"
+                anchorTop="-24%"
+                zIndex={200}
+              >
+                <div className="pointer-events-none flex flex-col items-center">
+                  <div className="relative w-7 h-7 flex items-center justify-center">
+                    <span className="ios-parent-pulse absolute inset-0 rounded-full bg-[#007AFF]/35" />
+                    <span className="relative w-[18px] h-[18px] rounded-full bg-[#007AFF] border-[3px] border-white shadow-[0_4px_14px_rgba(0,122,255,0.5)]" />
+                  </div>
+                  <span className="mt-1 px-2.5 py-0.5 rounded-full bg-white/95 text-[#1D1D1F] text-[11px] font-bold whitespace-nowrap shadow-[0_4px_12px_rgba(0,0,0,0.14)] border border-black/5">
+                    موقعي
+                  </span>
+                </div>
+              </AdvancedMarker>
+            )}
+
+            {/* Live Midpoint Distance Pill */}
+            {midPoint && distanceMeters !== null && distanceMeters >= 1 && (
+              <AdvancedMarker
+                position={midPoint}
+                anchorLeft="-50%"
+                anchorTop="-50%"
+                zIndex={250}
+              >
+                <div
+                  className={`pointer-events-none inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold whitespace-nowrap tabular-nums shadow-[0_6px_16px_rgba(0,0,0,0.16)] border ${
+                    isAlertActive && !guidanceActive
+                      ? 'bg-[#FF3B30] text-white border-white/40'
+                      : 'bg-white/95 text-[#1D1D1F] border-black/8'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isAlertActive && !guidanceActive ? 'bg-white' : 'bg-[#007AFF]'
+                    }`}
+                  />
+                  <span>{formatDistanceArabic(distanceMeters)}</span>
+                </div>
+              </AdvancedMarker>
+            )}
+
+            {/* Directional Guidance Arrow pointing from Parent toward Child */}
+            {arrowPoint && (
+              <AdvancedMarker
+                position={arrowPoint}
+                anchorLeft="-50%"
+                anchorTop="-50%"
+                zIndex={280}
+              >
+                <div
+                  className="pointer-events-none w-8 h-8 rounded-full bg-[#007AFF] border-[2.5px] border-white flex items-center justify-center shadow-[0_6px_16px_rgba(0,122,255,0.48)]"
+                  style={{ transform: `rotate(${bearingDeg}deg)` }}
+                >
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="#FFFFFF"
+                    strokeWidth="2.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 19V5" />
+                    <path d="M5 12l7-7 7 7" />
+                  </svg>
+                </div>
+              </AdvancedMarker>
+            )}
+
+            {/* All Added Children Live Drop-Pin Markers with Real Isolated Wristband Image */}
+            {renderedChildren.map((child) => {
+              const style = BAND_STYLE_MAP[child.styleId] || BAND_STYLE_MAP.midnight;
+              const ringColor = child.isAlertActive
+                ? '#FF3B30'
+                : child.isSelected
+                ? '#007AFF'
+                : '#FFFFFF';
+
+              return (
+                <AdvancedMarker
+                  key={child.bandId}
+                  position={child.displayPos}
+                  anchorLeft="-50%"
+                  anchorTop="-68%"
+                  zIndex={child.isSelected ? 320 : 290}
+                  onClick={
+                    onSelectChild ? () => onSelectChild(child.bandId) : undefined
+                  }
+                >
+                  <div
+                    className={`flex flex-col items-center transition-transform ${
+                      onSelectChild ? 'cursor-pointer hover:scale-105' : 'pointer-events-none'
+                    }`}
+                  >
+                    <div className="relative flex items-center justify-center">
+                      <span
+                        className={`absolute inset-[-6px] rounded-full ${
+                          child.isAlertActive
+                            ? 'ios-child-alert-pulse bg-[#FF3B30]/45'
+                            : 'ios-child-safe-pulse bg-[#34C759]/30'
+                        }`}
+                      />
+                      <div
+                        className="relative w-12 h-12 rounded-full bg-white flex items-center justify-center p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.22)]"
+                        style={{
+                          border: `3px solid ${ringColor}`,
+                        }}
+                      >
+                        <img
+                          src={style.imageUrl}
+                          alt={child.childName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-contain mix-blend-multiply select-none"
+                        />
+                        <span
+                          className={`absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-white ${
+                            child.isAlertActive ? 'bg-[#FF3B30]' : 'bg-[#34C759]'
+                          }`}
+                        />
+                      </div>
+                    </div>
+                    {/* Crisp drop-pin pointer tail */}
+                    <div
+                      className="w-0 h-0 -mt-0.5 border-l-[6px] border-l-transparent border-r-[6px] border-r-transparent border-t-[7px] drop-shadow-[0_2px_3px_rgba(0,0,0,0.18)]"
+                      style={{ borderTopColor: ringColor }}
+                    />
+                    <span
+                      className={`mt-1 px-2.5 py-0.5 rounded-full bg-white/95 text-[11px] font-bold whitespace-nowrap shadow-[0_4px_14px_rgba(0,0,0,0.16)] border ${
+                        child.isAlertActive
+                          ? 'text-[#FF3B30] border-[#FF3B30]/30'
+                          : child.isSelected
+                          ? 'text-[#007AFF] border-[#007AFF]/25'
+                          : 'text-[#1D1D1F] border-black/5'
+                      }`}
+                    >
+                      {child.childName}
+                    </span>
+                  </div>
+                </AdvancedMarker>
+              );
+            })}
+          </GoogleMap>
+        </APIProvider>
+      </div>
 
       {/* Top Floating Live Guidance Card when "الرجوع للطفل" is active */}
       {guidanceActive && childName && (
@@ -457,22 +817,22 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               className="px-3.5 py-2.5 rounded-full bg-[#34C759] hover:bg-[#2EB350] text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-[0_6px_16px_rgba(52,199,89,0.32)] transition-transform active:scale-95"
             >
               <CheckCircle2 className="w-4 h-4" strokeWidth={2.2} />
-              <span>تم الوصول للطفل</span>
+              <span>تم الوصول</span>
             </button>
           )}
         </div>
       )}
 
-      {/* Minimal Floating iOS Map Controls (left side in RTL) */}
-      <div className="no-print fixed left-4 top-20 z-[1100] flex flex-col gap-2">
+      {/* Clean Floating Map Mode, Landmarks Toggle & 3D Switcher (Left Column in RTL) */}
+      <div className="no-print fixed left-4 top-16 sm:top-20 z-[1100] flex flex-col items-start gap-1.5 sm:gap-2">
         <button
           type="button"
           onClick={handleRecenter}
           title="توسيط الموقع"
           aria-label="توسيط الموقع"
-          className="ios-glass w-11 h-11 rounded-full flex items-center justify-center text-[#007AFF] hover:bg-white transition-transform active:scale-95"
+          className="ios-glass w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-[#007AFF] hover:bg-white transition-transform active:scale-95"
         >
-          <LocateFixed className="w-5 h-5" strokeWidth={1.85} />
+          <LocateFixed className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
         </button>
 
         {onCalibrateNow && (
@@ -481,50 +841,188 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
             onClick={handleCalibrateAndCenter}
             title="تحديث ومطابقة الموقع الحالي"
             aria-label="تحديث ومطابقة الموقع الحالي"
-            className="ios-glass w-11 h-11 rounded-full flex items-center justify-center text-[#34C759] hover:bg-white transition-transform active:scale-95"
+            className="ios-glass w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-[#34C759] hover:bg-white transition-transform active:scale-95"
           >
-            <Crosshair className="w-5 h-5" strokeWidth={1.85} />
+            <Crosshair className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
           </button>
         )}
 
+        {/* Map Type Segmented Pill: Roadmap / Satellite / Terrain */}
+        <div className="ios-glass rounded-full flex flex-col overflow-hidden p-1 gap-0.5">
+          <button
+            type="button"
+            onClick={() => setMapTypeId('roadmap')}
+            title="خريطة"
+            aria-label="خريطة"
+            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all ${
+              mapTypeId === 'roadmap'
+                ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.35)]'
+                : 'text-[#1D1D1F] hover:bg-white/70'
+            }`}
+          >
+            <MapIcon className="w-4 h-4" strokeWidth={1.9} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setMapTypeId('hybrid')}
+            title="قمر صناعي"
+            aria-label="قمر صناعي"
+            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all ${
+              mapTypeId === 'hybrid'
+                ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.35)]'
+                : 'text-[#1D1D1F] hover:bg-white/70'
+            }`}
+          >
+            <Satellite className="w-4 h-4" strokeWidth={1.9} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setMapTypeId('terrain')}
+            title="تضاريس"
+            aria-label="تضاريس"
+            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all ${
+              mapTypeId === 'terrain'
+                ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.35)]'
+                : 'text-[#1D1D1F] hover:bg-white/70'
+            }`}
+          >
+            <Mountain className="w-4 h-4" strokeWidth={1.9} />
+          </button>
+        </div>
+
+        {/* 3D Tilt Toggle */}
+        <button
+          type="button"
+          onClick={() => setIs3DView((prev) => !prev)}
+          title={is3DView ? 'عرض ثنائي الأبعاد' : 'عرض ثلاثي الأبعاد للمباني'}
+          aria-label="تبديل العرض ثلاثي الأبعاد"
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-[11px] font-bold transition-all active:scale-95 ${
+            is3DView
+              ? 'bg-[#1D1D1F] text-white shadow-[0_6px_18px_rgba(0,0,0,0.22)]'
+              : 'ios-glass text-[#1D1D1F] hover:bg-white'
+          }`}
+        >
+          <Box className="w-4 h-4" strokeWidth={2} />
+        </button>
+
+        {/* Zoom Controls */}
         <div className="ios-glass rounded-full flex flex-col overflow-hidden">
           <button
             type="button"
-            onClick={() => mapRef.current?.zoomIn()}
+            onClick={handleZoomIn}
             title="تكبير"
             aria-label="تكبير"
-            className="w-11 h-10 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
+            className="w-10 h-9 sm:w-11 sm:h-10 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
           >
             <Plus className="w-4 h-4" strokeWidth={2} />
           </button>
           <div className="h-px bg-[#E5E5EA] mx-2" />
           <button
             type="button"
-            onClick={() => mapRef.current?.zoomOut()}
+            onClick={handleZoomOut}
             title="تصغير"
             aria-label="تصغير"
-            className="w-11 h-10 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
+            className="w-10 h-9 sm:w-11 sm:h-10 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
           >
             <Minus className="w-4 h-4" strokeWidth={2} />
           </button>
         </div>
 
+        {onSetManualLocation && (
+          <button
+            type="button"
+            onClick={() => {
+              setPlacingGate(false);
+              setPickingMyLocation((prev) => !prev);
+            }}
+            title="تحديد موقعي الحقيقي يدوياً على الخريطة"
+            aria-label="تحديد موقعي الحقيقي يدوياً"
+            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+              pickingMyLocation
+                ? 'bg-[#007AFF] text-white shadow-[0_6px_18px_rgba(0,122,255,0.38)]'
+                : 'ios-glass text-[#1D1D1F] hover:bg-white'
+            }`}
+          >
+            <MapPin className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
+          </button>
+        )}
+
         {canAddGate && onAddExitGate && (
           <button
             type="button"
-            onClick={() => setPlacingGate((prev) => !prev)}
+            onClick={() => {
+              setPickingMyLocation(false);
+              setPlacingGate((prev) => !prev);
+            }}
             title="تحديد بوابة خروج على الخريطة"
             aria-label="تحديد بوابة خروج"
-            className={`w-11 h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
               placingGate
                 ? 'bg-[#FF9500] text-white shadow-[0_6px_18px_rgba(255,149,0,0.35)]'
                 : 'ios-glass text-[#1D1D1F] hover:bg-white'
             }`}
           >
-            <DoorOpen className="w-5 h-5" strokeWidth={1.85} />
+            <DoorOpen className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
           </button>
         )}
+
+        {/* Hide / Show Map Landmarks (POIs) Floating Pill Button */}
+        <button
+          type="button"
+          onClick={() => setHideLandmarks((prev) => !prev)}
+          aria-pressed={hideLandmarks}
+          title={hideLandmarks ? 'إظهار معالم الخريطة' : 'إخفاء معالم الخريطة'}
+          aria-label={hideLandmarks ? 'إظهار معالم الخريطة' : 'إخفاء معالم الخريطة'}
+          className={`h-10 px-3 rounded-full flex items-center gap-1.5 text-[11px] font-bold whitespace-nowrap transition-all active:scale-95 ${
+            hideLandmarks
+              ? 'bg-[#1D1D1F] text-white shadow-[0_6px_18px_rgba(0,0,0,0.22)]'
+              : 'ios-glass text-[#1D1D1F] hover:bg-white'
+          }`}
+        >
+          {hideLandmarks ? (
+            <Eye className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+          ) : (
+            <EyeOff className="w-3.5 h-3.5 shrink-0 text-[#6E6E73]" strokeWidth={2} />
+          )}
+          <Landmark className="w-3.5 h-3.5 shrink-0 hidden sm:block opacity-80" strokeWidth={2} />
+          <span>{hideLandmarks ? 'إظهار المعالم' : 'إخفاء المعالم'}</span>
+        </button>
       </div>
+
+      {/* Subtle Floating Safe-Zone & Signal Pill (Bottom-Left above dock so it never collides with fixed + button on right) */}
+      {parentPos && (
+        <div className="no-print fixed left-4 bottom-24 z-[1100] hidden sm:flex items-center gap-2 ios-glass rounded-full px-3.5 py-2 text-[11px] font-semibold text-[#1D1D1F]">
+          <ShieldCheck
+            className={`w-3.5 h-3.5 ${isAlertActive ? 'text-[#FF3B30]' : 'text-[#34C759]'}`}
+            strokeWidth={2.2}
+          />
+          <span className="tabular-nums">النطاق الآمن {safeRadiusMeters} م</span>
+          <span className="w-1 h-1 rounded-full bg-[#C7C7CC]" />
+          <span
+            className={`tabular-nums ${
+              parentPos.accuracy <= 12
+                ? 'text-[#1E8E3E]'
+                : isHighAccuracy(parentPos)
+                ? 'text-[#007AFF]'
+                : 'text-[#FF9500]'
+            }`}
+          >
+            {parentPos.accuracy <= 12
+              ? `دقة فائقة ${Math.max(1, Math.round(parentPos.accuracy))} م`
+              : isHighAccuracy(parentPos)
+              ? `دقة عالية ${Math.round(parentPos.accuracy)} م`
+              : parentPos.accuracy <= 45
+              ? `دقة متوسطة ${Math.round(parentPos.accuracy)} م`
+              : `موقع تقريبي Wi-Fi (${Math.round(parentPos.accuracy)} م)`}
+          </span>
+        </div>
+      )}
+
+      {pickingMyLocation && (
+        <div className="no-print fixed top-16 left-1/2 -translate-x-1/2 z-[1100] ios-glass rounded-full px-4 py-1.5 text-xs font-semibold text-[#007AFF]">
+          اضغط على موقعك الحقيقي على الخريطة لتثبيته
+        </div>
+      )}
 
       {placingGate && (
         <div className="no-print fixed top-16 left-1/2 -translate-x-1/2 z-[1100] ios-glass rounded-full px-4 py-1.5 text-xs font-semibold text-[#FF9500]">
