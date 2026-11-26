@@ -1,0 +1,134 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@layer base {
+  html {
+    font-family: 'Alexandria', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #F5F5F7;
+    color: #1D1D1F;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    overflow-x: hidden;
+    background-color: #F5F5F7;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean Apple-style floating glass surface */
+.ios-glass {
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(28px);
+  -webkit-backdrop-filter: blur(28px);
+  border: 1px solid rgba(255, 255, 255, 0.92);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
+}
+
+/* Minimal unobtrusive Leaflet customization */
+.leaflet-container {
+  font-family: 'Alexandria', -apple-system, sans-serif !important;
+  background: #F5F5F7 !important;
+  z-index: 0 !important;
+}
+
+.leaflet-tile-pane {
+  filter: saturate(0.28) brightness(1.06) contrast(0.92);
+}
+
+.leaflet-control-attribution {
+  font-size: 9px !important;
+  background: rgba(255, 255, 255, 0.55) !important;
+  backdrop-filter: blur(8px);
+  color: #86868B !important;
+  padding: 1px 6px !important;
+  border-radius: 999px 0 0 0 !important;
+}
+
+.leaflet-control-attribution a {
+  color: #86868B !important;
+}
+
+/* iOS Find My pulsing blue parent ring */
+@keyframes iosParentPulse {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.ios-parent-pulse {
+  animation: iosParentPulse 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Gentle crimson emergency pulse */
+@keyframes alertBreath {
+  0%, 100% {
+    background-color: rgba(255, 59, 48, 0.95);
+  }
+  50% {
+    background-color: rgba(220, 38, 38, 0.98);
+  }
+}
+
+.ios-alert-pulse {
+  animation: alertBreath 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ios-parent-pulse,
+  .ios-alert-pulse {
+    animation: none;
+  }
+}
+
+/* Clean A4 Print Layout for QR stickers */
+@page {
+  size: A4 portrait;
+  margin: 10mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-sheet {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #FFFFFF !important;
+  }
+
+  .print-card-item {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+}
