@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, PlusCircle, SlidersHorizontal, X } from 'lucide-react';
+import { Plus, PlusCircle, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { DynamicIslandPill } from './components/DynamicIslandPill';
 import { FloatingDock } from './components/FloatingDock';
 import { ChildMapMarker, LiveGpsMap } from './components/LiveGpsMap';
@@ -33,11 +33,12 @@ import {
 } from './utils/audioAlerts';
 import {
   applyCalibrationToChild,
-  createDefaultExitGatesAround,
+  computeBearingDegrees,
   formatDistanceArabic,
   haversineMeters,
   isCoarseFix,
   isHighAccuracy,
+  offsetMeters,
 } from './utils/geo';
 import { acquireUltraPreciseFix, GpsKalmanFilter } from './utils/gpsPrecision';
 import {
@@ -94,9 +95,11 @@ export default function App() {
       DEFAULT_SAFE_RADIUS_METERS
   );
 
-  // Real GPS state (smoothed with responsive EMA + stationary deadband + instant snap on upgrades)
+  // Real GPS state (2D Kalman filtered) + optional Parent Directional Movement position
   const [myGpsPos, setMyGpsPos] = useState<GpsPoint | null>(null);
+  const [parentNavPos, setParentNavPos] = useState<GpsPoint | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
+  const [verifiedGpsBreach, setVerifiedGpsBreach] = useState(false);
 
   // MQTT & Precision GNSS Kalman filter instances (local + per-band remote streams)
   const [connectionStatus, setConnectionStatus] = useState<MqttConnectionStatus>('connecting');
@@ -473,7 +476,9 @@ export default function App() {
     }
 
     // Booth / Desktop device:
-    // NEVER overwrite a high-accuracy smartphone anchor or live smartphone wristband with coarse Wi-Fi!
+    // Keep ALL co-located children tightly unified at the exact same current spot (0 م)
+    // unless a real external wristband phone (?w=BAND_ID) is actively transmitting or parent is using directional movement!
+    if (parentNavPos) return;
     const now = Date.now();
     setSessions((prev) =>
       prev.map((s) => {
@@ -481,23 +486,19 @@ export default function App() {
         const lastHighAccExternal = externalHighAccWristbandRef.current[s.bandId] || 0;
         if (now - lastHighAccExternal < 15000) return s;
 
-        const alreadyHasHighAccAnchor =
-          (isHighAccuracy(s.childPos) && !manualLocationLockedRef.current) ||
-          (isHighAccuracy(s.calibration?.anchoredPoint) && !manualLocationLockedRef.current);
-        if (alreadyHasHighAccAnchor && isCoarseFix(myGpsPos)) {
-          return s;
-        }
-
-        const nextGates =
-          s.exitGates.length > 0 ? s.exitGates : createDefaultExitGatesAround(myGpsPos);
         sync?.publishChildPos(s.bandId, myGpsPos);
-        if (s.exitGates.length === 0) {
-          sync?.publishMeta({ ...s, exitGates: nextGates });
-        }
-        return { ...s, childPos: myGpsPos, exitGates: nextGates };
+        const cleanCal = s.calibration
+          ? {
+              ...s.calibration,
+              latBias: 0,
+              lngBias: 0,
+              anchoredPoint: null,
+            }
+          : null;
+        return { ...s, childPos: myGpsPos, calibration: cleanCal };
       })
     );
-  }, [myGpsPos, route.mode, route.bandId]);
+  }, [myGpsPos, parentNavPos, route.mode, route.bandId]);
 
   const activeSessions = useMemo(
     () => sessions.filter((s) => s.status === 'active'),
@@ -535,13 +536,11 @@ export default function App() {
           calibratedAt: Date.now(),
           version: (trackedSession.calibration?.version || 0) + 1,
         };
-        const updatedGates = createDefaultExitGatesAround(trueAnchor);
         const updatedSession: BandSession = {
           ...trackedSession,
           childPos: trueAnchor,
           parentPos: trueAnchor,
           calibration,
-          exitGates: updatedGates,
         };
 
         setSessions((prev) => prev.map((s) => (s.bandId === bandId ? updatedSession : s)));
@@ -598,12 +597,10 @@ export default function App() {
         calibratedAt: Date.now(),
         version: (trackedSession.calibration?.version || 0) + 1,
       };
-      const updatedGates = createDefaultExitGatesAround(trueAnchor);
       const updatedSession: BandSession = {
         ...trackedSession,
         childPos: trueAnchor,
         calibration,
-        exitGates: updatedGates,
       };
       setSessions((prev) => prev.map((s) => (s.bandId === bandId ? updatedSession : s)));
       syncRef.current?.publishCalibration(bandId, calibration);
@@ -612,8 +609,9 @@ export default function App() {
     }
   }, [trackedSession, myGpsPos, route.mode]);
 
-  // Compute calibrated effective Parent & Child positions (always live real GPS, never frozen!)
+  // Compute calibrated effective Parent & Child positions (always live & unified, never scattered!)
   const effectiveParentPos = useMemo(() => {
+    if (parentNavPos) return parentNavPos;
     if (route.mode === 'parent') return myGpsPos || trackedSession?.parentPos || null;
     if (
       trackedSession?.parentPos &&
@@ -623,14 +621,23 @@ export default function App() {
     }
     if (myGpsPos) return myGpsPos;
     return trackedSession?.parentPos || trackedSession?.calibration?.anchoredPoint || null;
-  }, [route.mode, myGpsPos, trackedSession]);
+  }, [parentNavPos, route.mode, myGpsPos, trackedSession]);
 
   const effectiveChildPos = useMemo(() => {
     if (route.mode === 'wristband') return myGpsPos || trackedSession?.childPos || null;
     if (!trackedSession) return null;
+
+    if (route.mode === 'booth') {
+      const hasExternalBand =
+        Date.now() - (externalHighAccWristbandRef.current[trackedSession.bandId] || 0) < 15000;
+      if (!hasExternalBand && !parentNavPos && myGpsPos) {
+        return myGpsPos;
+      }
+    }
+
     const rawChild = trackedSession.childPos || (route.mode === 'booth' ? myGpsPos : null);
     return applyCalibrationToChild(rawChild, trackedSession.calibration);
-  }, [route.mode, myGpsPos, trackedSession]);
+  }, [route.mode, myGpsPos, parentNavPos, trackedSession]);
 
   const liveDistanceMeters = useMemo(() => {
     if (!effectiveParentPos || !effectiveChildPos) return null;
@@ -638,24 +645,95 @@ export default function App() {
     return rawDist < 0.8 ? 0 : rawDist;
   }, [effectiveParentPos, effectiveChildPos]);
 
-  // Build map markers for ALL active children at their REAL live GPS location (never fake Cairo coords)
+  // Sustained breach verification for live GPS (prevents 1-frame indoor GPS spikes from popping random Red Alerts!)
+  const hasIndependentDevicesForTracked = useMemo(() => {
+    if (!trackedSession) return false;
+    if (parentNavPos) return true;
+    if (route.mode === 'parent') return Boolean(trackedSession.childPos);
+    const hasExtParent = Boolean(externalParentLastSeenRef.current[trackedSession.bandId]);
+    const hasExtBand =
+      Date.now() - (externalHighAccWristbandRef.current[trackedSession.bandId] || 0) < 15000;
+    return hasExtParent || hasExtBand;
+  }, [trackedSession, parentNavPos, route.mode]);
+
+  useEffect(() => {
+    if (!trackedSession || trackedSession.status !== 'active') {
+      setVerifiedGpsBreach(false);
+      return;
+    }
+
+    const bandId = trackedSession.bandId;
+    if (safeLockByBand[bandId]) {
+      setVerifiedGpsBreach(false);
+      return;
+    }
+
+    // Directional Parent Movement mode: 100% deterministic & immediate breach evaluation
+    if (parentNavPos) {
+      const isBreaching =
+        liveDistanceMeters !== null && liveDistanceMeters > trackedSession.safeRadiusMeters + 0.3;
+      setVerifiedGpsBreach(isBreaching);
+      return;
+    }
+
+    // Live GPS mode: require independent devices, reliable accuracy (not coarse Wi-Fi >35m),
+    // and sustained breach for 2.5 continuous seconds before triggering the Red Alert screen
+    const bothAccurate = !isCoarseFix(effectiveParentPos) && !isCoarseFix(effectiveChildPos);
+    const isRawBreach =
+      hasIndependentDevicesForTracked &&
+      bothAccurate &&
+      liveDistanceMeters !== null &&
+      liveDistanceMeters > trackedSession.safeRadiusMeters + 1.0;
+
+    if (!isRawBreach) {
+      setVerifiedGpsBreach(false);
+      return;
+    }
+
+    const confirmTimer = window.setTimeout(() => {
+      setVerifiedGpsBreach(true);
+    }, 2500);
+
+    return () => {
+      window.clearTimeout(confirmTimer);
+    };
+  }, [
+    trackedSession,
+    parentNavPos,
+    liveDistanceMeters,
+    safeLockByBand,
+    hasIndependentDevicesForTracked,
+    effectiveParentPos,
+    effectiveChildPos,
+  ]);
+
+  // Build map markers for ALL active children at their EXACT true location (never scattered when co-located!)
   const allChildrenMapMarkers: ChildMapMarker[] = useMemo(() => {
     if (route.mode !== 'booth') return [];
 
     return activeSessions.flatMap((sess) => {
-      const rawChild = sess.childPos || myGpsPos;
+      const hasExternalBand =
+        Date.now() - (externalHighAccWristbandRef.current[sess.bandId] || 0) < 15000;
+      const rawChild =
+        !hasExternalBand && !parentNavPos && myGpsPos ? myGpsPos : sess.childPos || myGpsPos;
       if (!rawChild) return [];
+
       const calibratedChild =
-        applyCalibrationToChild(rawChild, sess.calibration) || rawChild;
+        !hasExternalBand && !parentNavPos && myGpsPos
+          ? myGpsPos
+          : applyCalibrationToChild(rawChild, sess.calibration) || rawChild;
+
       const hasExternalParent = Boolean(
         sess.parentPos && externalParentLastSeenRef.current[sess.bandId]
       );
       const refParent =
+        parentNavPos ||
         (hasExternalParent ? sess.parentPos : null) ||
         myGpsPos ||
         sess.parentPos ||
         sess.calibration?.anchoredPoint ||
         null;
+
       const dist =
         refParent && calibratedChild
           ? (() => {
@@ -663,23 +741,23 @@ export default function App() {
               return d < 0.8 ? 0 : d;
             })()
           : null;
+
       const safeConfirmedAt = Math.max(
         sess.calibration?.safeConfirmedAt || 0,
         confirmedSafeAtByBand[sess.bandId] || 0
       );
       const isBandSafeLocked = Boolean(safeLockByBand[sess.bandId]);
       const hasTamper = sess.tamperActive && (sess.tamperAt || 0) > safeConfirmedAt + 1500;
-      const hasFreshPostConfirmFix =
-        safeConfirmedAt === 0 ||
-        ((refParent?.ts || 0) > safeConfirmedAt + 5000 &&
-          (calibratedChild?.ts || 0) > safeConfirmedAt + 5000 &&
+      const canTriggerDist =
+        Boolean(parentNavPos) ||
+        ((hasExternalBand || hasExternalParent) &&
           !isCoarseFix(refParent) &&
           !isCoarseFix(calibratedChild));
       const hasDistAlert =
         !isBandSafeLocked &&
-        hasFreshPostConfirmFix &&
+        canTriggerDist &&
         dist !== null &&
-        dist > sess.safeRadiusMeters + 1.0;
+        dist > sess.safeRadiusMeters + (parentNavPos ? 0.3 : 1.0);
 
       return [
         {
@@ -697,12 +775,13 @@ export default function App() {
     route.mode,
     activeSessions,
     myGpsPos,
+    parentNavPos,
     safeLockByBand,
     confirmedSafeAtByBand,
     trackedSession?.bandId,
   ]);
 
-  // Evaluate live two-way separation alert, Exit Gate proximity, and Tamper alert
+  // Evaluate live two-way separation alert, user-placed Exit Gate proximity, and Tamper alert (100% deterministic!)
   const activeAlert: ActiveAlertKind | null = useMemo(() => {
     if (!trackedSession || trackedSession.status !== 'active') return null;
 
@@ -719,14 +798,12 @@ export default function App() {
     }
 
     // 2. Hard 45-second stabilization lock after clicking "تم الوصول للطفل" / "المنطقة الآمنة"
-    // Guarantees zero immediate audio/visual re-triggers from GPS drift or queued MQTT packets
     if (isBandSafeLocked) {
       return null;
     }
 
-    // 3. After confirmation, only re-arm distance/gate alerts if genuinely fresh post-confirm GPS
-    // updates from high-accuracy devices show real separation (never from stale/coarse Wi-Fi coords)
-    if (safeConfirmedAt > 0) {
+    // 3. After confirmation (in live GPS mode), require fresh post-confirm accurate fixes
+    if (safeConfirmedAt > 0 && !parentNavPos) {
       const parentFresh = (effectiveParentPos?.ts || 0) > safeConfirmedAt + 5000;
       const childFresh = (effectiveChildPos?.ts || 0) > safeConfirmedAt + 5000;
       const bothAccurate = !isCoarseFix(effectiveParentPos) && !isCoarseFix(effectiveChildPos);
@@ -735,25 +812,22 @@ export default function App() {
       }
     }
 
-    // 4. Exit gate alert ONLY fires if child is near a gate AND actually separated from parent
-    if (effectiveChildPos && trackedSession.exitGates.length > 0) {
-      const separatedFromParent =
-        liveDistanceMeters === null ||
-        liveDistanceMeters > Math.min(3.5, trackedSession.safeRadiusMeters);
-      if (separatedFromParent) {
-        const nearGate = trackedSession.exitGates.some(
-          (gate) => haversineMeters(effectiveChildPos, gate) <= gate.radiusMeters
-        );
-        if (nearGate) return 'exit_gate';
-      }
+    // 4. Exit gate alert ONLY fires for gates the user explicitly placed AND when verified separated from parent
+    if (
+      verifiedGpsBreach &&
+      effectiveChildPos &&
+      trackedSession.exitGates.length > 0 &&
+      liveDistanceMeters !== null &&
+      liveDistanceMeters > Math.min(3.5, trackedSession.safeRadiusMeters)
+    ) {
+      const nearGate = trackedSession.exitGates.some(
+        (gate) => haversineMeters(effectiveChildPos, gate) <= gate.radiusMeters
+      );
+      if (nearGate) return 'exit_gate';
     }
 
-    // 5. Distance breach with hysteresis buffer to prevent boundary flicker
-    const breachMargin = safeConfirmedAt > 0 ? 1.5 : 0.5;
-    if (
-      liveDistanceMeters !== null &&
-      liveDistanceMeters > trackedSession.safeRadiusMeters + breachMargin
-    ) {
+    // 5. Verified Distance Breach (zero random glitches!)
+    if (verifiedGpsBreach) {
       return 'distance';
     }
 
@@ -765,6 +839,8 @@ export default function App() {
     liveDistanceMeters,
     safeLockByBand,
     confirmedSafeAtByBand,
+    verifiedGpsBreach,
+    parentNavPos,
   ]);
 
   // Manage emergency alarm sound, browser Notification, and Auto-Clear on return
@@ -920,18 +996,39 @@ export default function App() {
         version: (trackedSession.calibration?.version || 0) + 1,
       };
 
-      const updatedGates = createDefaultExitGatesAround(parentPoint);
       const updatedSession: BandSession = {
         ...trackedSession,
         parentPos: { ...parentPoint, ts: now },
         childPos: rawChild ? { ...rawChild, ts: now } : { ...parentPoint, ts: now },
         calibration,
-        exitGates: updatedGates,
         tamperActive: false,
       };
 
+      // Reset any directional movement override cleanly on reunion/calibration
+      setParentNavPos(null);
+      setVerifiedGpsBreach(false);
       autoCalibratedBandsRef.current.add(bandId);
-      setSessions((prev) => prev.map((s) => (s.bandId === bandId ? updatedSession : s)));
+
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.bandId === bandId) return updatedSession;
+          // On Booth manual calibration, keep all other co-located children unified at the exact same spot
+          if (
+            route.mode === 'booth' &&
+            s.status === 'active' &&
+            now - (externalHighAccWristbandRef.current[s.bandId] || 0) >= 15000
+          ) {
+            const unifiedPoint = { ...parentPoint, ts: now };
+            syncRef.current?.publishChildPos(s.bandId, unifiedPoint);
+            return {
+              ...s,
+              childPos: unifiedPoint,
+              calibration: null,
+            };
+          }
+          return s;
+        })
+      );
 
       syncRef.current?.publishCalibration(bandId, calibration);
       syncRef.current?.publishTamper(bandId, false);
@@ -956,7 +1053,7 @@ export default function App() {
       if (reason === 'reunion') {
         showToast('success', 'تم الوصول للطفل وتأمين النطاق', 'تم إيقاف التنبيه ومطابقة الموقع (0 م)');
       } else {
-        showToast('success', 'تم تحديث ومطابقة الموقع الحالي (0 م)');
+        showToast('success', 'تم تحديث ومطابقة موقع جميع الأجهزة (0 م)');
       }
     },
     [trackedSession, myGpsPos, route.mode, route.bandId, showToast, lockBandSafe]
@@ -979,9 +1076,197 @@ export default function App() {
     performZeroPointCalibration('reunion');
   }, [performZeroPointCalibration]);
 
+  // Parent Directional Movement: Move Parent pin N/S/E/W in meters while keeping children anchored
+  const handleMoveParentDirection = useCallback(
+    (northMeters: number, eastMeters: number) => {
+      const origin = parentNavPos || effectiveParentPos || myGpsPos;
+      if (!origin) {
+        showToast('info', 'انتظر تحديد الموقع أولاً');
+        return;
+      }
+
+      const now = Date.now();
+      // If starting directional movement from co-located Booth state, snapshot children cleanly at their current real spot
+      if (!parentNavPos && route.mode === 'booth') {
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.status !== 'active') return s;
+            const anchorPos = s.childPos || myGpsPos || origin;
+            return { ...s, childPos: anchorPos, calibration: null };
+          })
+        );
+      }
+
+      const shifted = offsetMeters(origin, northMeters, eastMeters);
+      const nextParent: GpsPoint = {
+        lat: shifted.lat,
+        lng: shifted.lng,
+        accuracy: 3,
+        speed: 1.5,
+        ts: now,
+        isCoarse: false,
+      };
+      setParentNavPos(nextParent);
+
+      // If presenter explicitly moves Parent away beyond safeRadiusMeters via directional arrows,
+      // release any prior post-reunion lock so the Red Alert triggers deterministically on cue
+      if (trackedSession && effectiveChildPos) {
+        const nextDist = haversineMeters(nextParent, effectiveChildPos);
+        if (nextDist > trackedSession.safeRadiusMeters + 0.3 && safeLockByBand[trackedSession.bandId]) {
+          clearAlertSuppression(trackedSession.bandId);
+          setSafeLockByBand((prev) => ({ ...prev, [trackedSession.bandId]: false }));
+        }
+      }
+
+      if (route.mode === 'parent' && route.bandId) {
+        syncRef.current?.publishParentPos(route.bandId, nextParent);
+      }
+    },
+    [
+      parentNavPos,
+      effectiveParentPos,
+      effectiveChildPos,
+      trackedSession,
+      safeLockByBand,
+      myGpsPos,
+      route.mode,
+      route.bandId,
+      showToast,
+    ]
+  );
+
+  // Parent Directional Movement: Step directly along the compass bearing toward the selected child
+  const handleStepTowardChild = useCallback(() => {
+    const currentParent = parentNavPos || effectiveParentPos || myGpsPos;
+    const targetChild = effectiveChildPos;
+    if (!currentParent || !targetChild) return;
+
+    const dist = haversineMeters(currentParent, targetChild);
+    if (dist <= 1.2) {
+      // Reached the child! Snap cleanly to 0m and stop alert immediately
+      setParentNavPos({
+        lat: targetChild.lat,
+        lng: targetChild.lng,
+        accuracy: 3,
+        speed: 0,
+        ts: Date.now(),
+        isCoarse: false,
+      });
+      if (activeAlert) {
+        performZeroPointCalibration('reunion', {
+          lat: targetChild.lat,
+          lng: targetChild.lng,
+          accuracy: 3,
+          speed: 0,
+          ts: Date.now(),
+          isCoarse: false,
+        });
+      }
+      return;
+    }
+
+    const stepMeters = Math.min(1.6, dist);
+    const bearingRad = (computeBearingDegrees(currentParent, targetChild) * Math.PI) / 180;
+    const northStep = Math.cos(bearingRad) * stepMeters;
+    const eastStep = Math.sin(bearingRad) * stepMeters;
+    handleMoveParentDirection(northStep, eastStep);
+  }, [
+    parentNavPos,
+    effectiveParentPos,
+    myGpsPos,
+    effectiveChildPos,
+    activeAlert,
+    performZeroPointCalibration,
+    handleMoveParentDirection,
+  ]);
+
+  const handleResetParentMovement = useCallback(() => {
+    setParentNavPos(null);
+    setVerifiedGpsBreach(false);
+    stopEmergencyAlarm();
+    closeEmergencyNotification();
+    showToast('success', 'تمت العودة لموقع GPS الحقيقي');
+  }, [showToast]);
+
+  // Delete a single child cleanly from map, pills, QR print, alerts & localStorage
+  const handleDeleteChild = useCallback(
+    (bandId: string) => {
+      const target = sessions.find((s) => s.bandId === bandId);
+      suppressAlertsImmediately(bandId, 10000);
+      delete childFiltersRef.current[bandId];
+      delete parentFiltersRef.current[bandId];
+      delete externalHighAccWristbandRef.current[bandId];
+      delete externalParentLastSeenRef.current[bandId];
+      delete confirmedSafeAtRef.current[bandId];
+      if (safeLockTimersRef.current[bandId] !== undefined) {
+        window.clearTimeout(safeLockTimersRef.current[bandId]);
+        delete safeLockTimersRef.current[bandId];
+      }
+
+      if (target && target.status === 'active') {
+        syncRef.current?.publishTamper(bandId, false);
+        syncRef.current?.publishMeta({
+          ...target,
+          status: 'returned',
+          returnedAt: Date.now(),
+          tamperActive: false,
+        });
+      }
+
+      setSessions((prev) => {
+        const remaining = prev.filter((s) => s.bandId !== bandId);
+        const nextActive = remaining.find((s) => s.status === 'active');
+        setSelectedBandId((curr) => (curr === bandId ? nextActive?.bandId || '' : curr));
+        if (!nextActive) {
+          setParentNavPos(null);
+          setVerifiedGpsBreach(false);
+          setSettingsOpen(false);
+        }
+        return remaining;
+      });
+
+      if (target) {
+        showToast('info', `تم حذف ${target.childName} من الخريطة`);
+      }
+    },
+    [sessions, showToast]
+  );
+
+  // Delete all children at once
+  const handleDeleteAllChildren = useCallback(() => {
+    stopEmergencyAlarm();
+    closeEmergencyNotification();
+    sessions.forEach((s) => {
+      if (s.status === 'active') {
+        syncRef.current?.publishTamper(s.bandId, false);
+        syncRef.current?.publishMeta({
+          ...s,
+          status: 'returned',
+          returnedAt: Date.now(),
+          tamperActive: false,
+        });
+      }
+    });
+    childFiltersRef.current = {};
+    parentFiltersRef.current = {};
+    externalHighAccWristbandRef.current = {};
+    externalParentLastSeenRef.current = {};
+    confirmedSafeAtRef.current = {};
+    Object.values(safeLockTimersRef.current).forEach((id) => window.clearTimeout(id));
+    safeLockTimersRef.current = {};
+
+    setSessions([]);
+    setSelectedBandId('');
+    setParentNavPos(null);
+    setVerifiedGpsBreach(false);
+    setSettingsOpen(false);
+    showToast('info', 'تم حذف جميع الأطفال من الخريطة');
+  }, [sessions, showToast]);
+
   // Ultra-precise live GPS refresh (runs multi-sample GNSS burst & resets Kalman filter to sharpest lock)
   const handleRefreshGps = useCallback(() => {
     manualLocationLockedRef.current = false;
+    setParentNavPos(null);
     if (typeof navigator === 'undefined' || !navigator.geolocation) return;
 
     acquireUltraPreciseFix({
@@ -1009,6 +1294,7 @@ export default function App() {
         isCoarse: false,
       };
       manualLocationLockedRef.current = true;
+      setParentNavPos(null);
       myGpsFilterRef.current.seed(pinned);
       setMyGpsPos(pinned);
       setGpsError(null);
@@ -1019,25 +1305,14 @@ export default function App() {
             if (s.status !== 'active') return s;
             const hasExternalBand =
               now - (externalHighAccWristbandRef.current[s.bandId] || 0) < 15000;
-            const updatedGates = createDefaultExitGatesAround(pinned);
-            const nextCalibration: CalibrationState = {
-              latBias: 0,
-              lngBias: 0,
-              anchoredPoint: pinned,
-              calibratedAt: now,
-              safeConfirmedAt: s.calibration?.safeConfirmedAt,
-              version: (s.calibration?.version || 0) + 1,
-            };
             const updated: BandSession = {
               ...s,
               childPos: hasExternalBand ? s.childPos : pinned,
-              calibration: hasExternalBand ? s.calibration : nextCalibration,
-              exitGates: updatedGates,
+              calibration: hasExternalBand ? s.calibration : null,
             };
             syncRef.current?.publishMeta(updated);
             if (!hasExternalBand) {
               syncRef.current?.publishChildPos(s.bandId, pinned);
-              syncRef.current?.publishCalibration(s.bandId, nextCalibration);
             }
             return updated;
           })
@@ -1058,6 +1333,7 @@ export default function App() {
   // Map Corner Button: "تحديث ومطابقة الموقع الحالي" (runs ultra-precise GNSS burst before zero-point lock)
   const handleCalibrateNow = useCallback(() => {
     manualLocationLockedRef.current = false;
+    setParentNavPos(null);
     if (typeof navigator !== 'undefined' && navigator.geolocation) {
       acquireUltraPreciseFix({
         maxDurationMs: 2800,
@@ -1078,7 +1354,7 @@ export default function App() {
     }
   }, [performZeroPointCalibration]);
 
-  // Issue one or multiple wristband sessions in a batch with the exact same unified safe distance
+  // Issue one or multiple wristband sessions in a batch with the exact same unified safe distance & real location
   const handleIssueBands = useCallback(
     (
       entries: Array<{ childName: string; styleId: BandStyleId }>,
@@ -1086,7 +1362,7 @@ export default function App() {
     ): BandSession[] => {
       if (entries.length === 0) return [];
       const now = Date.now();
-      const defaultGates = myGpsPos ? createDefaultExitGatesAround(myGpsPos) : [];
+      const anchorSpot = myGpsPos;
 
       const created: BandSession[] = entries.map((entry, idx) => {
         const bandId = createNumericBandId();
@@ -1099,19 +1375,28 @@ export default function App() {
           safeRadiusMeters,
           createdAt: now + idx,
           status: 'active',
-          childPos: myGpsPos,
+          childPos: anchorSpot,
           parentPos: null,
           calibration: null,
-          exitGates: defaultGates,
+          exitGates: [],
           tamperActive: false,
         };
       });
 
       setGlobalSafeRadiusMeters(safeRadiusMeters);
+      setParentNavPos(null);
       setSessions((prev) => {
-        // Keep all active children synchronized to the same unified safe distance
+        // Keep all active children synchronized to the same unified safe distance & spot
         const updatedExisting = prev.map((s) =>
-          s.status === 'active' ? { ...s, safeRadiusMeters } : s
+          s.status === 'active'
+            ? {
+                ...s,
+                safeRadiusMeters,
+                ...(anchorSpot && now - (externalHighAccWristbandRef.current[s.bandId] || 0) >= 15000
+                  ? { childPos: anchorSpot, calibration: null }
+                  : {}),
+              }
+            : s
         );
         return [...created, ...updatedExisting];
       });
@@ -1243,6 +1528,10 @@ export default function App() {
           onCalibrateNow={handleCalibrateNow}
           onRefreshGps={handleRefreshGps}
           onSetManualLocation={handleSetManualLocation}
+          onMoveParentDirection={handleMoveParentDirection}
+          onStepTowardChild={handleStepTowardChild}
+          onResetParentMovement={handleResetParentMovement}
+          isParentManualMoving={Boolean(parentNavPos)}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
@@ -1300,10 +1589,14 @@ export default function App() {
             onCalibrateNow={trackedSession ? handleCalibrateNow : undefined}
             onRefreshGps={handleRefreshGps}
             onSetManualLocation={handleSetManualLocation}
+            onMoveParentDirection={handleMoveParentDirection}
+            onStepTowardChild={trackedSession ? handleStepTowardChild : undefined}
+            onResetParentMovement={handleResetParentMovement}
+            isParentManualMoving={Boolean(parentNavPos)}
             onArrivedAtChild={handleArrivedAtChild}
           />
 
-          {/* Top-Right Floating Active Child Selector & Unified Safe Distance Control */}
+          {/* Top-Right Floating Active Child Selector (with quick delete ×) & Unified Safe Distance Control */}
           {trackedSession ? (
             <div className="no-print fixed right-4 top-20 z-[1150] flex flex-col items-end gap-2 max-w-[calc(100vw-5.5rem)]">
               <div className="flex items-center gap-2 flex-wrap justify-end">
@@ -1311,34 +1604,52 @@ export default function App() {
                   const selected = sess.bandId === trackedSession.bandId;
                   const style = BAND_STYLE_MAP[sess.styleId] || BAND_STYLE_MAP.midnight;
                   return (
-                    <button
+                    <div
                       key={sess.bandId}
-                      type="button"
-                      onClick={() => setSelectedBandId(sess.bandId)}
-                      className={`pr-1.5 pl-3.5 py-1.5 rounded-full text-xs font-semibold flex items-center gap-2 transition-all active:scale-95 ${
+                      className={`pr-1.5 pl-1.5 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all ${
                         selected
                           ? 'bg-[#1D1D1F] text-white shadow-[0_6px_20px_rgba(0,0,0,0.16)]'
                           : 'ios-glass text-[#1D1D1F] hover:bg-white'
                       }`}
                     >
-                      <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0">
-                        <img
-                          src={style.imageUrl}
-                          alt={style.name}
-                          referrerPolicy="no-referrer"
-                          className="w-5 h-5 object-contain mix-blend-multiply"
-                        />
-                      </span>
-                      <span>{sess.childName}</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBandId(sess.bandId)}
+                        className="flex items-center gap-2 pl-1 active:scale-95 transition-transform"
+                      >
+                        <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0">
+                          <img
+                            src={style.imageUrl}
+                            alt={style.name}
+                            referrerPolicy="no-referrer"
+                            className="w-5 h-5 object-contain mix-blend-multiply"
+                          />
+                        </span>
+                        <span>{sess.childName}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteChild(sess.bandId)}
+                        title={`حذف ${sess.childName}`}
+                        aria-label={`حذف ${sess.childName}`}
+                        className={`w-5 h-5 rounded-full flex items-center justify-center transition-colors ${
+                          selected
+                            ? 'text-white/70 hover:text-white hover:bg-white/15'
+                            : 'text-[#86868B] hover:text-[#FF3B30] hover:bg-[#FF3B30]/10'
+                        }`}
+                      >
+                        <X className="w-3 h-3" strokeWidth={2.4} />
+                      </button>
+                    </div>
                   );
                 })}
 
                 <button
                   type="button"
                   onClick={() => setSettingsOpen((prev) => !prev)}
-                  title="مسافة الأمان لجميع الأطفال"
-                  aria-label="مسافة الأمان لجميع الأطفال"
+                  title="إعدادات الأطفال ومسافة الأمان"
+                  aria-label="إعدادات الأطفال ومسافة الأمان"
                   className="ios-glass w-10 h-10 rounded-full flex items-center justify-center text-[#1D1D1F] hover:bg-white transition-transform active:scale-95"
                 >
                   {settingsOpen ? (
@@ -1350,7 +1661,7 @@ export default function App() {
               </div>
 
               {settingsOpen && (
-                <div className="ios-glass rounded-3xl p-4 w-68 space-y-3">
+                <div className="ios-glass rounded-3xl p-4 w-72 space-y-3">
                   <div className="flex items-center justify-between text-xs gap-2">
                     <span className="font-semibold text-[#6E6E73]">
                       مسافة الأمان لجميع الأطفال
@@ -1375,6 +1686,63 @@ export default function App() {
                         ? formatDistanceArabic(liveDistanceMeters)
                         : '0 م'}
                     </span>
+                  </div>
+
+                  {/* Manage & Delete Active Children List */}
+                  <div className="pt-2 border-t border-[#E5E5EA] space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-[#6E6E73]">
+                        الأطفال المضافون ({activeSessions.length})
+                      </span>
+                      {activeSessions.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={handleDeleteAllChildren}
+                          className="text-[11px] font-bold text-[#FF3B30] hover:underline flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" strokeWidth={2} />
+                          <span>حذف الكل</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-36 overflow-y-auto space-y-1 pl-0.5">
+                      {activeSessions.map((sess) => {
+                        const style = BAND_STYLE_MAP[sess.styleId] || BAND_STYLE_MAP.midnight;
+                        return (
+                          <div
+                            key={sess.bandId}
+                            className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-2xl bg-white/70"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setSelectedBandId(sess.bandId)}
+                              className="flex items-center gap-2 min-w-0 flex-1 text-right"
+                            >
+                              <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0 border border-black/5">
+                                <img
+                                  src={style.imageUrl}
+                                  alt={style.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-5 h-5 object-contain mix-blend-multiply"
+                                />
+                              </span>
+                              <span className="text-xs font-semibold text-[#1D1D1F] truncate">
+                                {sess.childName}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteChild(sess.bandId)}
+                              title={`حذف ${sess.childName}`}
+                              aria-label={`حذف ${sess.childName}`}
+                              className="w-7 h-7 rounded-full bg-[#FF3B30]/10 hover:bg-[#FF3B30] text-[#FF3B30] hover:text-white flex items-center justify-center shrink-0 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               )}

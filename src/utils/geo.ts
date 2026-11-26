@@ -56,6 +56,22 @@ export function computeBearingDegrees(
   return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
+export function bearingToArabicDirection(deg: number): string {
+  const normalized = ((deg % 360) + 360) % 360;
+  const directions = [
+    'شمال',
+    'شمال شرق',
+    'شرق',
+    'جنوب شرق',
+    'جنوب',
+    'جنوب غرب',
+    'غرب',
+    'شمال غرب',
+  ];
+  const idx = Math.round(normalized / 45) % 8;
+  return directions[idx];
+}
+
 /**
  * Smooths raw GPS coordinates while snapping immediately on accuracy upgrades,
  * stale previous fixes, or real large position corrections so the pin always
