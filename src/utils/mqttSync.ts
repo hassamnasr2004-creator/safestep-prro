@@ -1,5 +1,5 @@
 import mqtt, { MqttClient } from 'mqtt';
-import { BandSession, ExitGatePoint, GpsPoint } from '../types/safestep';
+import { BandSession, CalibrationState, ExitGatePoint, GpsPoint } from '../types/safestep';
 
 const BROKER_URLS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -34,7 +34,10 @@ export interface SyncCallbacks {
   onChildPos?: (bandId: string, pos: GpsPoint, fromSelf: boolean) => void;
   onParentPos?: (bandId: string, pos: GpsPoint, fromSelf: boolean) => void;
   onTamper?: (bandId: string, tamper: TamperPayload) => void;
+  onCalibration?: (bandId: string, calibration: CalibrationState, fromSelf: boolean) => void;
 }
+
+type TopicKind = 'meta' | 'child' | 'parent' | 'tamper' | 'calibration';
 
 export class SafeStepRealtimeSync {
   private client: MqttClient | null = null;
@@ -53,7 +56,7 @@ export class SafeStepRealtimeSync {
       this.channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
       this.channel.onmessage = (event) => {
         const msg = event.data as {
-          kind: 'meta' | 'child' | 'parent' | 'tamper';
+          kind: TopicKind;
           bandId: string;
           senderId?: string;
           payload: unknown;
@@ -130,7 +133,7 @@ export class SafeStepRealtimeSync {
       const parts = topic.split('/');
       if (parts.length < 5) return;
       const bandId = parts[3];
-      const kind = parts[4] as 'meta' | 'child' | 'parent' | 'tamper';
+      const kind = parts[4] as TopicKind;
       try {
         const parsed = JSON.parse(message.toString()) as {
           _senderId?: string;
@@ -148,7 +151,7 @@ export class SafeStepRealtimeSync {
 
   private dispatchMessage(
     bandId: string,
-    kind: 'meta' | 'child' | 'parent' | 'tamper',
+    kind: TopicKind,
     payload: unknown,
     fromSelf: boolean
   ) {
@@ -160,6 +163,8 @@ export class SafeStepRealtimeSync {
       this.callbacks.onParentPos?.(bandId, payload as GpsPoint, fromSelf);
     } else if (kind === 'tamper') {
       this.callbacks.onTamper?.(bandId, payload as TamperPayload);
+    } else if (kind === 'calibration') {
+      this.callbacks.onCalibration?.(bandId, payload as CalibrationState, fromSelf);
     }
   }
 
@@ -171,11 +176,7 @@ export class SafeStepRealtimeSync {
     }
   }
 
-  private publish(
-    bandId: string,
-    kind: 'meta' | 'child' | 'parent' | 'tamper',
-    payload: unknown
-  ) {
+  private publish(bandId: string, kind: TopicKind, payload: unknown) {
     if (this.channel) {
       try {
         this.channel.postMessage({ kind, bandId, senderId: this.senderId, payload });
@@ -217,6 +218,10 @@ export class SafeStepRealtimeSync {
 
   public publishTamper(bandId: string, active: boolean) {
     this.publish(bandId, 'tamper', { active, ts: Date.now() } satisfies TamperPayload);
+  }
+
+  public publishCalibration(bandId: string, calibration: CalibrationState) {
+    this.publish(bandId, 'calibration', calibration);
   }
 
   public destroy() {

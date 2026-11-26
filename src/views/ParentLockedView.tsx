@@ -18,10 +18,12 @@ interface ParentLockedViewProps {
   gpsError: string | null;
   soundSilenced: boolean;
   alertMinimized: boolean;
+  guidanceActive: boolean;
   onToggleSilence: () => void;
-  onMinimizeAlert: () => void;
+  onReturnToChild: () => void;
+  onArrivedAtChild: () => void;
   onExpandAlert: () => void;
-  onClearTamper: () => void;
+  onCalibrateNow: () => void;
 }
 
 export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
@@ -35,10 +37,12 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   gpsError,
   soundSilenced,
   alertMinimized,
+  guidanceActive,
   onToggleSilence,
-  onMinimizeAlert,
+  onReturnToChild,
+  onArrivedAtChild,
   onExpandAlert,
-  onClearTamper,
+  onCalibrateNow,
 }) => {
   const [showPin, setShowPin] = useState(false);
 
@@ -64,7 +68,10 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         safeRadiusMeters={safeRadius}
         distanceMeters={distanceMeters}
         isAlertActive={Boolean(activeAlert)}
+        guidanceActive={guidanceActive}
         exitGates={session?.exitGates || []}
+        onCalibrateNow={onCalibrateNow}
+        onArrivedAtChild={onArrivedAtChild}
       />
 
       {/* Locked Parent Bottom Floating Card */}
@@ -107,7 +114,10 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  <span className="font-bold text-sm tracking-[0.22em] text-[#1D1D1F] tabular-nums" dir="ltr">
+                  <span
+                    className="font-bold text-sm tracking-[0.22em] text-[#1D1D1F] tabular-nums"
+                    dir="ltr"
+                  >
                     {showPin ? session.returnPin : '••••'}
                   </span>
                   <button
@@ -136,8 +146,8 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         soundSilenced={soundSilenced}
         minimizedToMap={alertMinimized}
         onToggleSilence={onToggleSilence}
-        onMinimizeToMap={onMinimizeAlert}
-        onClearTamper={onClearTamper}
+        onReturnToChild={onReturnToChild}
+        onArrivedAtChild={onArrivedAtChild}
       />
     </div>
   );

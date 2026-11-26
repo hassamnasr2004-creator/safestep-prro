@@ -13,8 +13,18 @@ export interface BandStyle {
 export interface GpsPoint {
   lat: number;
   lng: number;
-  accuracy?: number;
+  accuracy: number;
+  speed?: number | null;
   ts: number;
+  isCoarse?: boolean;
+}
+
+export interface CalibrationState {
+  latBias: number;
+  lngBias: number;
+  anchoredPoint: GpsPoint | null;
+  calibratedAt: number;
+  version: number;
 }
 
 export interface ExitGatePoint {
@@ -38,6 +48,7 @@ export interface BandSession {
   returnedAt?: number;
   childPos: GpsPoint | null;
   parentPos: GpsPoint | null;
+  calibration: CalibrationState | null;
   exitGates: ExitGatePoint[];
   tamperActive: boolean;
   tamperAt?: number;

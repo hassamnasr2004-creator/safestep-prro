@@ -88,9 +88,23 @@
   animation: alertBreath 1.4s ease-in-out infinite;
 }
 
+@keyframes guidanceDashFlow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.guidance-path-animated {
+  animation: guidanceDashFlow 0.9s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ios-parent-pulse,
-  .ios-alert-pulse {
+  .ios-alert-pulse,
+  .guidance-path-animated {
     animation: none;
   }
 }

@@ -1,9 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
-import { DoorOpen, LocateFixed, Minus, Plus } from 'lucide-react';
+import {
+  CheckCircle2,
+  Crosshair,
+  DoorOpen,
+  LocateFixed,
+  Minus,
+  Navigation,
+  Plus,
+} from 'lucide-react';
 import { BAND_STYLE_MAP } from '../data/safestepData';
 import { BandStyleId, ExitGatePoint, GpsPoint } from '../types/safestep';
-import { formatDistanceArabic } from '../utils/geo';
+import { computeBearingDegrees, formatDistanceArabic } from '../utils/geo';
 
 interface LiveGpsMapProps {
   parentPos: GpsPoint | null;
@@ -13,9 +21,12 @@ interface LiveGpsMapProps {
   safeRadiusMeters: number;
   distanceMeters: number | null;
   isAlertActive: boolean;
+  guidanceActive?: boolean;
   exitGates: ExitGatePoint[];
   canAddGate?: boolean;
   onAddExitGate?: (lat: number, lng: number) => void;
+  onCalibrateNow?: () => void;
+  onArrivedAtChild?: () => void;
 }
 
 const DEFAULT_FALLBACK_CENTER: [number, number] = [30.0292, 31.4085];
@@ -36,15 +47,19 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
   safeRadiusMeters,
   distanceMeters,
   isAlertActive,
+  guidanceActive = false,
   exitGates,
   canAddGate = false,
   onAddExitGate,
+  onCalibrateNow,
+  onArrivedAtChild,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const parentMarkerRef = useRef<L.Marker | null>(null);
   const childMarkerRef = useRef<L.Marker | null>(null);
   const lineRef = useRef<L.Polyline | null>(null);
+  const arrowMarkerRef = useRef<L.Marker | null>(null);
   const distanceMarkerRef = useRef<L.Marker | null>(null);
   const safeCircleRef = useRef<L.Circle | null>(null);
   const gateLayerRef = useRef<L.LayerGroup | null>(null);
@@ -110,12 +125,28 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
       parentMarkerRef.current = null;
       childMarkerRef.current = null;
       lineRef.current = null;
+      arrowMarkerRef.current = null;
       distanceMarkerRef.current = null;
       safeCircleRef.current = null;
       gateLayerRef.current = null;
       hasCenteredRef.current = false;
     };
   }, []);
+
+  // Auto-zoom cleanly onto both pins when entering guidance mode ("الرجوع للطفل")
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !guidanceActive) return;
+    if (parentPos && childPos) {
+      const bounds = L.latLngBounds(
+        [parentPos.lat, parentPos.lng],
+        [childPos.lat, childPos.lng]
+      );
+      map.fitBounds(bounds.pad(0.45), { maxZoom: 20, animate: true });
+    } else if (childPos) {
+      map.setView([childPos.lat, childPos.lng], 19, { animate: true });
+    }
+  }, [guidanceActive, parentPos, childPos]);
 
   // Update Parent Pin & Safe Zone Circle
   useEffect(() => {
@@ -233,7 +264,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
     }
   }, [childPos, childName, childStyleId, isAlertActive]);
 
-  // Update Connection Line & Midpoint Distance Pill
+  // Update Connection Line, Directional Guidance Arrow, & Distance Pill
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -247,6 +278,10 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         distanceMarkerRef.current.remove();
         distanceMarkerRef.current = null;
       }
+      if (arrowMarkerRef.current) {
+        arrowMarkerRef.current.remove();
+        arrowMarkerRef.current = null;
+      }
       return;
     }
 
@@ -254,26 +289,30 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
       [parentPos.lat, parentPos.lng],
       [childPos.lat, childPos.lng],
     ];
-    const strokeColor = isAlertActive ? '#FF3B30' : '#007AFF';
+    const strokeColor = guidanceActive
+      ? '#007AFF'
+      : isAlertActive
+      ? '#FF3B30'
+      : '#007AFF';
 
-    if (!lineRef.current) {
-      lineRef.current = L.polyline(pts, {
-        color: strokeColor,
-        weight: 3,
-        opacity: 0.78,
-        lineCap: 'round',
-      }).addTo(map);
-    } else {
-      lineRef.current.setLatLngs(pts);
-      lineRef.current.setStyle({ color: strokeColor });
+    if (lineRef.current) {
+      lineRef.current.remove();
     }
+    lineRef.current = L.polyline(pts, {
+      color: strokeColor,
+      weight: guidanceActive ? 4.5 : 3,
+      opacity: guidanceActive ? 0.92 : 0.78,
+      dashArray: guidanceActive ? '10 8' : undefined,
+      className: guidanceActive ? 'guidance-path-animated' : '',
+      lineCap: 'round',
+    }).addTo(map);
 
     const midLat = (parentPos.lat + childPos.lat) / 2;
     const midLng = (parentPos.lng + childPos.lng) / 2;
     const distLabel = formatDistanceArabic(distanceMeters);
 
     const pillHtml = `
-      <div style="display:inline-flex;align-items:center;justify-content:center;padding:3px 10px;border-radius:9999px;background:${isAlertActive ? '#FF3B30' : 'rgba(255,255,255,0.94)'};color:${isAlertActive ? '#FFFFFF' : '#1D1D1F'};font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,0.12);border:1px solid ${isAlertActive ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.06)'};font-variant-numeric:tabular-nums;">
+      <div style="display:inline-flex;align-items:center;justify-content:center;padding:3px 10px;border-radius:9999px;background:${isAlertActive && !guidanceActive ? '#FF3B30' : 'rgba(255,255,255,0.95)'};color:${isAlertActive && !guidanceActive ? '#FFFFFF' : '#1D1D1F'};font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,0.12);border:1px solid ${isAlertActive && !guidanceActive ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.06)'};font-variant-numeric:tabular-nums;">
         ${distLabel}
       </div>
     `;
@@ -295,7 +334,45 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
       distanceMarkerRef.current.setLatLng([midLat, midLng]);
       distanceMarkerRef.current.setIcon(distIcon);
     }
-  }, [parentPos, childPos, distanceMeters, isAlertActive]);
+
+    // Directional Arrow pointing from Parent toward Child when guidanceActive
+    if (guidanceActive && distanceMeters >= 1) {
+      const bearing = computeBearingDegrees(parentPos, childPos);
+      // Place arrow 72% of the way toward the child so it clearly points into the target
+      const arrowLat = parentPos.lat + (childPos.lat - parentPos.lat) * 0.72;
+      const arrowLng = parentPos.lng + (childPos.lng - parentPos.lng) * 0.72;
+
+      const arrowHtml = `
+        <div style="width:28px;height:28px;border-radius:9999px;background:#007AFF;border:2.5px solid #FFFFFF;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 14px rgba(0,122,255,0.42);transform:rotate(${bearing}deg);">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 19V5" />
+            <path d="M5 12l7-7 7 7" />
+          </svg>
+        </div>
+      `;
+
+      const arrowIcon = L.divIcon({
+        html: arrowHtml,
+        className: '',
+        iconSize: [28, 28],
+        iconAnchor: [14, 14],
+      });
+
+      if (!arrowMarkerRef.current) {
+        arrowMarkerRef.current = L.marker([arrowLat, arrowLng], {
+          icon: arrowIcon,
+          interactive: false,
+          zIndexOffset: 280,
+        }).addTo(map);
+      } else {
+        arrowMarkerRef.current.setLatLng([arrowLat, arrowLng]);
+        arrowMarkerRef.current.setIcon(arrowIcon);
+      }
+    } else if (arrowMarkerRef.current) {
+      arrowMarkerRef.current.remove();
+      arrowMarkerRef.current = null;
+    }
+  }, [parentPos, childPos, distanceMeters, isAlertActive, guidanceActive]);
 
   // Update Clean Minimal Exit Gate Pins
   useEffect(() => {
@@ -336,12 +413,55 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
     }
   };
 
+  const handleCalibrateAndCenter = () => {
+    onCalibrateNow?.();
+    handleRecenter();
+  };
+
+  const bearingDeg =
+    parentPos && childPos ? computeBearingDegrees(parentPos, childPos) : 0;
+
   return (
     <div className="relative w-full h-full">
       <div
         ref={containerRef}
         className={`relative z-0 isolate w-full h-full ${placingGate ? 'cursor-crosshair' : ''}`}
       />
+
+      {/* Top Floating Live Guidance Card when "الرجوع للطفل" is active */}
+      {guidanceActive && childName && (
+        <div className="no-print fixed top-16 left-1/2 -translate-x-1/2 z-[1180] w-[calc(100vw-2rem)] max-w-md ios-glass rounded-[28px] p-3.5 sm:p-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-[#007AFF] text-white flex items-center justify-center shrink-0 shadow-[0_6px_16px_rgba(0,122,255,0.3)]">
+              <Navigation
+                className="w-4 h-4 fill-current transition-transform duration-300"
+                style={{ transform: `rotate(${bearingDeg}deg)` }}
+                strokeWidth={2}
+              />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-bold text-[#1D1D1F] truncate">
+                اتجه نحو طفلك — المسافة المتبقية{' '}
+                <span className="text-[#007AFF] tabular-nums">
+                  {distanceMeters !== null ? formatDistanceArabic(distanceMeters) : '—'}
+                </span>
+              </p>
+              <p className="text-[11px] text-[#6E6E73] truncate">{childName}</p>
+            </div>
+          </div>
+
+          {onArrivedAtChild && (
+            <button
+              type="button"
+              onClick={onArrivedAtChild}
+              className="px-3.5 py-2.5 rounded-full bg-[#34C759] hover:bg-[#2EB350] text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-[0_6px_16px_rgba(52,199,89,0.32)] transition-transform active:scale-95"
+            >
+              <CheckCircle2 className="w-4 h-4" strokeWidth={2.2} />
+              <span>تم الوصول للطفل</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Minimal Floating iOS Map Controls (left side in RTL) */}
       <div className="no-print fixed left-4 top-20 z-[1100] flex flex-col gap-2">
@@ -354,6 +474,18 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         >
           <LocateFixed className="w-5 h-5" strokeWidth={1.85} />
         </button>
+
+        {onCalibrateNow && (
+          <button
+            type="button"
+            onClick={handleCalibrateAndCenter}
+            title="تحديث ومطابقة الموقع الحالي"
+            aria-label="تحديث ومطابقة الموقع الحالي"
+            className="ios-glass w-11 h-11 rounded-full flex items-center justify-center text-[#34C759] hover:bg-white transition-transform active:scale-95"
+          >
+            <Crosshair className="w-5 h-5" strokeWidth={1.85} />
+          </button>
+        )}
 
         <div className="ios-glass rounded-full flex flex-col overflow-hidden">
           <button

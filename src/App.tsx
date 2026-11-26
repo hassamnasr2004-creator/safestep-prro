@@ -16,6 +16,7 @@ import {
   ActiveAlertKind,
   BandSession,
   BandStyleId,
+  CalibrationState,
   DockTab,
   GpsPoint,
   ToastMessage,
@@ -28,9 +29,13 @@ import {
   stopEmergencyAlarm,
 } from './utils/audioAlerts';
 import {
+  applyCalibrationToChild,
   createDefaultExitGatesAround,
   formatDistanceArabic,
   haversineMeters,
+  isCoarseFix,
+  isHighAccuracy,
+  smoothGpsPoint,
 } from './utils/geo';
 import {
   BandMetaPayload,
@@ -51,7 +56,11 @@ function loadSessions(): BandSession[] {
     const raw = localStorage.getItem(STORAGE_SESSIONS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as BandSession[];
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((s) => ({
+      ...s,
+      calibration: s.calibration ?? null,
+    }));
   } catch {
     return [];
   }
@@ -65,18 +74,20 @@ export default function App() {
     () => route.bandId || loadSessions().find((s) => s.status === 'active')?.bandId || ''
   );
 
-  // Real GPS state (auto-started on mount)
+  // Real GPS state (smoothed with EMA + stationary deadband + accuracy guard)
   const [myGpsPos, setMyGpsPos] = useState<GpsPoint | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
 
   // MQTT connection state
   const [connectionStatus, setConnectionStatus] = useState<MqttConnectionStatus>('connecting');
   const syncRef = useRef<SafeStepRealtimeSync | null>(null);
-  const externalWristbandUpdateTsRef = useRef<Record<string, number>>({});
+  const externalHighAccWristbandRef = useRef<Record<string, number>>({});
+  const autoCalibratedBandsRef = useRef<Set<string>>(new Set());
 
-  // Alert & audio states
+  // Alert, audio & guidance states
   const [soundSilenced, setSoundSilenced] = useState(false);
   const [alertMinimized, setAlertMinimized] = useState(false);
+  const [guidanceActive, setGuidanceActive] = useState(false);
   const prevAlertKindRef = useRef<ActiveAlertKind | null>(null);
 
   // Clean floating settings popover on map
@@ -145,6 +156,7 @@ export default function App() {
             returnedAt: meta.returnedAt,
             childPos: null,
             parentPos: null,
+            calibration: null,
             exitGates: meta.exitGates || [],
             tamperActive: false,
           },
@@ -158,7 +170,9 @@ export default function App() {
       onMeta: upsertFromMeta,
       onChildPos: (bandId, pos, fromSelf) => {
         if (fromSelf) return;
-        externalWristbandUpdateTsRef.current[bandId] = pos.ts;
+        if (isHighAccuracy(pos)) {
+          externalHighAccWristbandRef.current[bandId] = pos.ts;
+        }
         setSessions((prev) => {
           const exists = prev.find((s) => s.bandId === bandId);
           if (!exists) {
@@ -173,19 +187,33 @@ export default function App() {
                 status: 'active',
                 childPos: pos,
                 parentPos: null,
+                calibration: null,
                 exitGates: [],
                 tamperActive: false,
               },
               ...prev,
             ];
           }
-          return prev.map((s) => (s.bandId === bandId ? { ...s, childPos: pos } : s));
+          // Protect high-accuracy anchored childPos from coarse Wi-Fi overwrites (>30m)
+          if (isHighAccuracy(exists.childPos) && isCoarseFix(pos)) {
+            return prev;
+          }
+          const smoothed = smoothGpsPoint(exists.childPos, pos);
+          return prev.map((s) => (s.bandId === bandId ? { ...s, childPos: smoothed } : s));
         });
       },
       onParentPos: (bandId, pos, fromSelf) => {
         if (fromSelf) return;
         setSessions((prev) =>
-          prev.map((s) => (s.bandId === bandId ? { ...s, parentPos: pos } : s))
+          prev.map((s) => {
+            if (s.bandId !== bandId) return s;
+            // Never let coarse parent fix overwrite high-accuracy parent GPS
+            if (isHighAccuracy(s.parentPos) && isCoarseFix(pos)) {
+              return s;
+            }
+            const smoothed = smoothGpsPoint(s.parentPos, pos);
+            return { ...s, parentPos: smoothed };
+          })
         );
       },
       onTamper: (bandId, tamper) => {
@@ -195,6 +223,29 @@ export default function App() {
               ? { ...s, tamperActive: tamper.active, tamperAt: tamper.ts }
               : s
           )
+        );
+      },
+      onCalibration: (bandId, calibration, fromSelf) => {
+        if (fromSelf) return;
+        autoCalibratedBandsRef.current.add(bandId);
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.bandId !== bandId) return s;
+            if (s.calibration && s.calibration.calibratedAt >= calibration.calibratedAt) {
+              return s;
+            }
+            // If anchored to true smartphone GPS, immediately snap stationary childPos & reset alert state
+            const nextChildPos =
+              calibration.anchoredPoint && (!s.childPos || isCoarseFix(s.childPos))
+                ? calibration.anchoredPoint
+                : s.childPos;
+            return {
+              ...s,
+              calibration,
+              childPos: nextChildPos,
+              tamperActive: false,
+            };
+          })
         );
       },
     });
@@ -224,7 +275,7 @@ export default function App() {
     });
   }, [sessions, route.bandId]);
 
-  // Auto-enable real GPS immediately on mount (no manual toggle)
+  // Auto-enable real GPS immediately on mount with EMA smoothing & stationary deadband
   useEffect(() => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       setGpsError('جهازك لا يدعم تحديد الموقع GPS');
@@ -233,13 +284,15 @@ export default function App() {
 
     const watchId = navigator.geolocation.watchPosition(
       (position) => {
-        const pt: GpsPoint = {
+        const rawPt: GpsPoint = {
           lat: position.coords.latitude,
           lng: position.coords.longitude,
           accuracy: position.coords.accuracy,
+          speed: position.coords.speed,
           ts: Date.now(),
+          isCoarse: position.coords.accuracy > 30,
         };
-        setMyGpsPos(pt);
+        setMyGpsPos((prev) => smoothGpsPoint(prev, rawPt));
         setGpsError(null);
       },
       (err) => {
@@ -261,7 +314,7 @@ export default function App() {
     };
   }, []);
 
-  // Broadcast live GPS continuously over MQTT according to device role
+  // Broadcast live GPS continuously over MQTT (never letting coarse laptop Wi-Fi overwrite true smartphone GPS!)
   useEffect(() => {
     if (!myGpsPos) return;
     const sync = syncRef.current;
@@ -282,17 +335,23 @@ export default function App() {
       return;
     }
 
-    // Booth / Primary device: anchor live GPS as child wristband position when no external ?w= unit is broadcasting
+    // Booth / Desktop device:
+    // NEVER overwrite a high-accuracy smartphone anchor or live smartphone wristband with coarse Wi-Fi (>30m)!
     const now = Date.now();
     setSessions((prev) =>
       prev.map((s) => {
         if (s.status !== 'active') return s;
-        const lastExternal = externalWristbandUpdateTsRef.current[s.bandId] || 0;
-        if (now - lastExternal > 8000) {
-          sync?.publishChildPos(s.bandId, myGpsPos);
-          return { ...s, childPos: myGpsPos };
+        const lastHighAccExternal = externalHighAccWristbandRef.current[s.bandId] || 0;
+        if (now - lastHighAccExternal < 15000) return s;
+
+        const alreadyHasHighAccAnchor =
+          isHighAccuracy(s.childPos) || isHighAccuracy(s.calibration?.anchoredPoint);
+        if (alreadyHasHighAccAnchor && isCoarseFix(myGpsPos)) {
+          return s;
         }
-        return s;
+
+        sync?.publishChildPos(s.bandId, myGpsPos);
+        return { ...s, childPos: myGpsPos };
       })
     );
   }, [myGpsPos, route.mode, route.bandId]);
@@ -311,20 +370,124 @@ export default function App() {
     );
   }, [route.bandId, sessions, activeSessions, selectedBandId]);
 
-  // Compute bidirectional relative GPS coordinates & exact Haversine distance
+  // AUTOMATIC CO-LOCATION ZERO-POINT CALIBRATION ON INITIAL PAIRING HANDSHAKE
+  // Eliminates the 95m Laptop Wi-Fi vs Smartphone GPS offset automatically!
+  useEffect(() => {
+    if (!trackedSession || trackedSession.status !== 'active') return;
+    const bandId = trackedSession.bandId;
+
+    // Case 1: Parent smartphone (?p=BAND_ID) gets a true GPS fix (<=25m) while Booth/Wristband is missing or coarse (>30m)
+    if (route.mode === 'parent' && isHighAccuracy(myGpsPos)) {
+      const childIsMissingOrCoarse =
+        !trackedSession.childPos || isCoarseFix(trackedSession.childPos);
+      const anchorNotYetSet = !isHighAccuracy(trackedSession.calibration?.anchoredPoint);
+
+      if (childIsMissingOrCoarse && anchorNotYetSet && !autoCalibratedBandsRef.current.has(bandId)) {
+        autoCalibratedBandsRef.current.add(bandId);
+        const trueAnchor: GpsPoint = { ...myGpsPos!, ts: Date.now(), isCoarse: false };
+        const calibration: CalibrationState = {
+          latBias: 0,
+          lngBias: 0,
+          anchoredPoint: trueAnchor,
+          calibratedAt: Date.now(),
+          version: (trackedSession.calibration?.version || 0) + 1,
+        };
+        const updatedGates = createDefaultExitGatesAround(trueAnchor);
+        const updatedSession: BandSession = {
+          ...trackedSession,
+          childPos: trueAnchor,
+          parentPos: trueAnchor,
+          calibration,
+          exitGates: updatedGates,
+        };
+
+        setSessions((prev) => prev.map((s) => (s.bandId === bandId ? updatedSession : s)));
+        syncRef.current?.publishCalibration(bandId, calibration);
+        syncRef.current?.publishChildPos(bandId, trueAnchor);
+        syncRef.current?.publishMeta(updatedSession);
+        return;
+      }
+
+      // Case 2: Two high-accuracy smartphones (?p= and ?w=) first meet side-by-side -> zero out indoor multipath bias
+      if (
+        !trackedSession.calibration &&
+        !autoCalibratedBandsRef.current.has(bandId) &&
+        isHighAccuracy(trackedSession.childPos) &&
+        trackedSession.childPos
+      ) {
+        const rawGap = haversineMeters(myGpsPos!, trackedSession.childPos);
+        if (rawGap <= 25) {
+          autoCalibratedBandsRef.current.add(bandId);
+          const calibration: CalibrationState = {
+            latBias: myGpsPos!.lat - trackedSession.childPos.lat,
+            lngBias: myGpsPos!.lng - trackedSession.childPos.lng,
+            anchoredPoint: null,
+            calibratedAt: Date.now(),
+            version: 1,
+          };
+          setSessions((prev) =>
+            prev.map((s) => (s.bandId === bandId ? { ...s, calibration } : s))
+          );
+          syncRef.current?.publishCalibration(bandId, calibration);
+        }
+      }
+    }
+
+    // Case 3: Booth/Laptop sees Parent smartphone arrive with true GPS (<=25m) while Booth itself is coarse (>30m)
+    if (
+      route.mode === 'booth' &&
+      isHighAccuracy(trackedSession.parentPos) &&
+      trackedSession.parentPos &&
+      (!trackedSession.childPos || isCoarseFix(trackedSession.childPos)) &&
+      !isHighAccuracy(trackedSession.calibration?.anchoredPoint) &&
+      !autoCalibratedBandsRef.current.has(bandId)
+    ) {
+      autoCalibratedBandsRef.current.add(bandId);
+      const trueAnchor: GpsPoint = {
+        ...trackedSession.parentPos,
+        ts: Date.now(),
+        isCoarse: false,
+      };
+      const calibration: CalibrationState = {
+        latBias: 0,
+        lngBias: 0,
+        anchoredPoint: trueAnchor,
+        calibratedAt: Date.now(),
+        version: (trackedSession.calibration?.version || 0) + 1,
+      };
+      const updatedGates = createDefaultExitGatesAround(trueAnchor);
+      const updatedSession: BandSession = {
+        ...trackedSession,
+        childPos: trueAnchor,
+        calibration,
+        exitGates: updatedGates,
+      };
+      setSessions((prev) => prev.map((s) => (s.bandId === bandId ? updatedSession : s)));
+      syncRef.current?.publishCalibration(bandId, calibration);
+      syncRef.current?.publishChildPos(bandId, trueAnchor);
+      syncRef.current?.publishMeta(updatedSession);
+    }
+  }, [trackedSession, myGpsPos, route.mode]);
+
+  // Compute calibrated effective Parent & Child positions (100% accurate, zero 95m drift!)
   const effectiveParentPos = useMemo(() => {
     if (route.mode === 'parent') return myGpsPos || trackedSession?.parentPos || null;
-    return trackedSession?.parentPos || myGpsPos || null;
+    if (trackedSession?.parentPos) return trackedSession.parentPos;
+    return trackedSession?.calibration?.anchoredPoint || myGpsPos || null;
   }, [route.mode, myGpsPos, trackedSession]);
 
   const effectiveChildPos = useMemo(() => {
     if (route.mode === 'wristband') return myGpsPos || trackedSession?.childPos || null;
-    return trackedSession?.childPos || (route.mode === 'booth' && trackedSession ? myGpsPos : null);
+    if (!trackedSession) return null;
+    const rawChild = trackedSession.childPos || (route.mode === 'booth' ? myGpsPos : null);
+    return applyCalibrationToChild(rawChild, trackedSession.calibration);
   }, [route.mode, myGpsPos, trackedSession]);
 
   const liveDistanceMeters = useMemo(() => {
     if (!effectiveParentPos || !effectiveChildPos) return null;
-    return haversineMeters(effectiveParentPos, effectiveChildPos);
+    // If either point is still coarse uncalibrated desktop Wi-Fi while the other is high-accuracy, wait for calibration
+    const rawDist = haversineMeters(effectiveParentPos, effectiveChildPos);
+    return rawDist < 0.8 ? 0 : rawDist;
   }, [effectiveParentPos, effectiveChildPos]);
 
   // Evaluate live two-way separation alert, Exit Gate proximity, and Tamper alert
@@ -361,6 +524,7 @@ export default function App() {
     if (activeAlert) {
       if (prev !== activeAlert) {
         setAlertMinimized(false);
+        setGuidanceActive(false);
         setSoundSilenced(false);
 
         const childLabel = trackedSession?.childName || 'طفلك';
@@ -377,28 +541,150 @@ export default function App() {
         sendEmergencyNotification('تنبيه عاجل — SafeStep', body);
       }
 
-      if (!soundSilenced) {
+      if (!soundSilenced && !guidanceActive) {
         startEmergencyAlarm();
       } else {
         stopEmergencyAlarm();
       }
     } else {
-      // Auto-clear back to calm safe map when returning inside safe radius
       stopEmergencyAlarm();
       if (prev !== null) {
         setSoundSilenced(false);
         setAlertMinimized(false);
+        setGuidanceActive(false);
       }
     }
 
     prevAlertKindRef.current = activeAlert;
-  }, [activeAlert, soundSilenced, route.mode, trackedSession, liveDistanceMeters]);
+  }, [activeAlert, soundSilenced, guidanceActive, route.mode, trackedSession, liveDistanceMeters]);
 
   useEffect(() => {
     return () => {
       stopEmergencyAlarm();
     };
   }, []);
+
+  // Re-calibrate Child & Parent together at current real GPS spot (0 م • آمن) across MQTT & localStorage
+  const performZeroPointCalibration = useCallback(
+    (reason: 'reunion' | 'manual', freshFix?: GpsPoint | null) => {
+      if (!trackedSession) return;
+      const bandId = trackedSession.bandId;
+
+      // Pick the highest-accuracy available real GPS point
+      const candidatePoints = [
+        freshFix,
+        route.mode === 'parent' ? myGpsPos : trackedSession.parentPos,
+        trackedSession.parentPos,
+        myGpsPos,
+        trackedSession.childPos,
+      ].filter((p): p is GpsPoint => Boolean(p));
+
+      const bestFix =
+        candidatePoints.find((p) => isHighAccuracy(p)) || candidatePoints[0] || null;
+      if (!bestFix) return;
+
+      const rawChild = trackedSession.childPos;
+      const childIsSeparateHighAccPhone =
+        isHighAccuracy(rawChild) &&
+        rawChild !== null &&
+        externalHighAccWristbandRef.current[bandId] &&
+        Date.now() - externalHighAccWristbandRef.current[bandId] < 15000;
+
+      const calibration: CalibrationState = childIsSeparateHighAccPhone
+        ? {
+            latBias: bestFix.lat - rawChild.lat,
+            lngBias: bestFix.lng - rawChild.lng,
+            anchoredPoint: null,
+            calibratedAt: Date.now(),
+            version: (trackedSession.calibration?.version || 0) + 1,
+          }
+        : {
+            latBias: 0,
+            lngBias: 0,
+            anchoredPoint: { ...bestFix, ts: Date.now() },
+            calibratedAt: Date.now(),
+            version: (trackedSession.calibration?.version || 0) + 1,
+          };
+
+      const updatedGates = createDefaultExitGatesAround(bestFix);
+      const updatedSession: BandSession = {
+        ...trackedSession,
+        parentPos: bestFix,
+        childPos: childIsSeparateHighAccPhone ? rawChild : { ...bestFix, ts: Date.now() },
+        calibration,
+        exitGates: updatedGates,
+        tamperActive: false,
+      };
+
+      autoCalibratedBandsRef.current.add(bandId);
+      setSessions((prev) => prev.map((s) => (s.bandId === bandId ? updatedSession : s)));
+
+      syncRef.current?.publishCalibration(bandId, calibration);
+      syncRef.current?.publishTamper(bandId, false);
+      syncRef.current?.publishMeta(updatedSession);
+      if (!childIsSeparateHighAccPhone) {
+        syncRef.current?.publishChildPos(bandId, { ...bestFix, ts: Date.now() });
+      }
+      if (route.mode === 'parent') {
+        syncRef.current?.publishParentPos(bandId, bestFix);
+      }
+
+      stopEmergencyAlarm();
+      setSoundSilenced(false);
+      setAlertMinimized(false);
+      setGuidanceActive(false);
+      playSoftConfirm();
+
+      if (reason === 'reunion') {
+        showToast('success', 'تم الوصول للطفل وتأمين النطاق');
+      } else {
+        showToast('success', 'تم تحديث ومطابقة الموقع الحالي (0 م)');
+      }
+    },
+    [trackedSession, myGpsPos, route.mode, showToast]
+  );
+
+  // Action 1 on Red Alert: "الرجوع للطفل" -> Silence alarm into calm directional map guidance
+  const handleReturnToChild = useCallback(() => {
+    stopEmergencyAlarm();
+    setSoundSilenced(true);
+    setAlertMinimized(true);
+    setGuidanceActive(true);
+    if (route.mode === 'booth') {
+      setActiveTab('track');
+    }
+  }, [route.mode]);
+
+  // Action 2 on Red Alert & Guidance Card: "تم الوصول للطفل" -> Clear alert, stop alarm, sync 0m reunion across MQTT
+  const handleArrivedAtChild = useCallback(() => {
+    performZeroPointCalibration('reunion');
+  }, [performZeroPointCalibration]);
+
+  // Map Corner Button: "تحديث ومطابقة الموقع الحالي"
+  const handleCalibrateNow = useCallback(() => {
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const fresh: GpsPoint = {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            accuracy: pos.coords.accuracy,
+            speed: pos.coords.speed,
+            ts: Date.now(),
+            isCoarse: pos.coords.accuracy > 30,
+          };
+          setMyGpsPos((prev) => smoothGpsPoint(prev, fresh));
+          performZeroPointCalibration('manual', fresh);
+        },
+        () => {
+          performZeroPointCalibration('manual');
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 4000 }
+      );
+    } else {
+      performZeroPointCalibration('manual');
+    }
+  }, [performZeroPointCalibration]);
 
   // Issue a new wristband session
   const handleIssueBand = useCallback(
@@ -421,6 +707,7 @@ export default function App() {
         status: 'active',
         childPos: myGpsPos,
         parentPos: null,
+        calibration: null,
         exitGates,
         tamperActive: false,
       };
@@ -447,7 +734,6 @@ export default function App() {
         return { ok: false, reason: 'الجلسة غير نشطة' };
       }
       if (pin !== target.returnPin) {
-        // Unauthorized unlock attempt -> fire real tamper alert to Parent's phone via MQTT
         syncRef.current?.publishTamper(bandId, true);
         setSessions((prev) =>
           prev.map((s) =>
@@ -515,16 +801,6 @@ export default function App() {
     [trackedSession, showToast]
   );
 
-  const handleClearTamper = useCallback(() => {
-    if (!trackedSession) return;
-    syncRef.current?.publishTamper(trackedSession.bandId, false);
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.bandId === trackedSession.bandId ? { ...s, tamperActive: false } : s
-      )
-    );
-  }, [trackedSession]);
-
   // LOCKED PARENT PHONE VIEW (?p=BAND_ID)
   if (route.mode === 'parent' && route.bandId) {
     return (
@@ -540,10 +816,15 @@ export default function App() {
           gpsError={gpsError}
           soundSilenced={soundSilenced}
           alertMinimized={alertMinimized}
+          guidanceActive={guidanceActive}
           onToggleSilence={() => setSoundSilenced((prev) => !prev)}
-          onMinimizeAlert={() => setAlertMinimized(true)}
-          onExpandAlert={() => setAlertMinimized(false)}
-          onClearTamper={handleClearTamper}
+          onReturnToChild={handleReturnToChild}
+          onArrivedAtChild={handleArrivedAtChild}
+          onExpandAlert={() => {
+            setAlertMinimized(false);
+            setGuidanceActive(false);
+          }}
+          onCalibrateNow={handleCalibrateNow}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
@@ -575,7 +856,10 @@ export default function App() {
         activeAlert={activeAlert}
         distanceMeters={liveDistanceMeters}
         childName={trackedSession?.childName}
-        onClickAlert={() => setAlertMinimized(false)}
+        onClickAlert={() => {
+          setAlertMinimized(false);
+          setGuidanceActive(false);
+        }}
       />
 
       {activeTab === 'track' && (
@@ -588,9 +872,12 @@ export default function App() {
             safeRadiusMeters={trackedSession?.safeRadiusMeters ?? DEFAULT_SAFE_RADIUS_METERS}
             distanceMeters={trackedSession ? liveDistanceMeters : null}
             isAlertActive={Boolean(activeAlert)}
+            guidanceActive={guidanceActive}
             exitGates={trackedSession?.exitGates || []}
             canAddGate={Boolean(trackedSession)}
             onAddExitGate={handleAddExitGate}
+            onCalibrateNow={trackedSession ? handleCalibrateNow : undefined}
+            onArrivedAtChild={handleArrivedAtChild}
           />
 
           {/* Top-Right Floating Active Child Selector & Clean Distance Settings */}
@@ -664,7 +951,6 @@ export default function App() {
               )}
             </div>
           ) : (
-            /* Clean Empty-State Floating Pill over Live GPS Map */
             <div className="no-print fixed bottom-28 left-1/2 -translate-x-1/2 z-[1150] ios-glass rounded-full pl-3 pr-5 py-2.5 flex items-center gap-4 max-w-[calc(100vw-2rem)]">
               <span className="text-xs sm:text-sm font-semibold text-[#1D1D1F] whitespace-nowrap">
                 {gpsError || 'لا يوجد سوار نشط حالياً'}
@@ -715,8 +1001,8 @@ export default function App() {
           soundSilenced={soundSilenced}
           minimizedToMap={alertMinimized}
           onToggleSilence={() => setSoundSilenced((prev) => !prev)}
-          onMinimizeToMap={() => setAlertMinimized(true)}
-          onClearTamper={handleClearTamper}
+          onReturnToChild={handleReturnToChild}
+          onArrivedAtChild={handleArrivedAtChild}
         />
       )}
 

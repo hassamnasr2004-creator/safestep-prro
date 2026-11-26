@@ -1,5 +1,12 @@
 import React from 'react';
-import { AlertTriangle, MapPin, ShieldAlert, Volume2, VolumeX } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Navigation,
+  ShieldAlert,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { ActiveAlertKind } from '../types/safestep';
 import { formatDistanceArabic } from '../utils/geo';
 
@@ -10,8 +17,8 @@ interface RedAlertOverlayProps {
   soundSilenced: boolean;
   minimizedToMap: boolean;
   onToggleSilence: () => void;
-  onMinimizeToMap: () => void;
-  onClearTamper?: () => void;
+  onReturnToChild: () => void;
+  onArrivedAtChild: () => void;
 }
 
 export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
@@ -21,8 +28,8 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
   soundSilenced,
   minimizedToMap,
   onToggleSilence,
-  onMinimizeToMap,
-  onClearTamper,
+  onReturnToChild,
+  onArrivedAtChild,
 }) => {
   if (!alertKind || minimizedToMap) return null;
 
@@ -43,14 +50,16 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
       role="alertdialog"
       aria-modal="true"
       aria-live="assertive"
-      className="no-print fixed inset-0 z-[2000] ios-alert-pulse backdrop-blur-2xl text-white flex flex-col items-center justify-between px-6 py-12 text-center"
+      className="no-print fixed inset-0 z-[2000] ios-alert-pulse backdrop-blur-2xl text-white flex flex-col items-center justify-between px-6 py-10 sm:py-12 text-center"
     >
+      {/* Top Pill */}
       <div className="w-full max-w-md flex items-center justify-center">
         <div className="px-4 py-1.5 rounded-full bg-white/15 border border-white/25 text-xs font-semibold">
           {childName}
         </div>
       </div>
 
+      {/* Center Alert Message */}
       <div className="max-w-lg space-y-6 flex flex-col items-center">
         <div className="w-24 h-24 rounded-full bg-white/15 border border-white/30 flex items-center justify-center shadow-[0_16px_40px_rgba(0,0,0,0.2)]">
           {alertKind === 'tamper' ? (
@@ -71,45 +80,41 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
         )}
       </div>
 
-      <div className="w-full max-w-sm flex flex-col gap-3">
-        <div className="grid grid-cols-2 gap-3">
+      {/* Bottom Action Pills: الرجوع للطفل + تم الوصول للطفل + كتم الصوت */}
+      <div className="w-full max-w-sm space-y-3">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onReturnToChild}
+            className="flex-1 py-4 px-5 rounded-full bg-white text-[#FF3B30] font-bold text-sm sm:text-base shadow-[0_12px_28px_rgba(0,0,0,0.22)] flex items-center justify-center gap-2 transition-transform active:scale-95"
+          >
+            <Navigation className="w-4 h-4 fill-current" strokeWidth={2} />
+            <span>الرجوع للطفل</span>
+          </button>
+
           <button
             type="button"
             onClick={onToggleSilence}
-            className="py-3.5 px-4 rounded-full bg-white text-[#FF3B30] font-bold text-sm shadow-lg flex items-center justify-center gap-2 transition-transform active:scale-95"
+            title={soundSilenced ? 'تشغيل الصوت' : 'كتم الصوت'}
+            aria-label={soundSilenced ? 'تشغيل الصوت' : 'كتم الصوت'}
+            className="w-14 h-14 rounded-full bg-white/20 hover:bg-white/25 border border-white/30 text-white flex items-center justify-center shrink-0 transition-transform active:scale-95"
           >
             {soundSilenced ? (
-              <>
-                <Volume2 className="w-4 h-4" strokeWidth={2} />
-                <span>تشغيل الصوت</span>
-              </>
+              <Volume2 className="w-5 h-5" strokeWidth={2} />
             ) : (
-              <>
-                <VolumeX className="w-4 h-4" strokeWidth={2} />
-                <span>كتم الصوت</span>
-              </>
+              <VolumeX className="w-5 h-5" strokeWidth={2} />
             )}
-          </button>
-
-          <button
-            type="button"
-            onClick={onMinimizeToMap}
-            className="py-3.5 px-4 rounded-full bg-white/20 hover:bg-white/25 border border-white/30 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-transform active:scale-95"
-          >
-            <MapPin className="w-4 h-4" strokeWidth={2} />
-            <span>عرض الخريطة</span>
           </button>
         </div>
 
-        {alertKind === 'tamper' && onClearTamper && (
-          <button
-            type="button"
-            onClick={onClearTamper}
-            className="w-full py-3 px-4 rounded-full bg-black/20 hover:bg-black/30 border border-white/20 text-white text-xs font-semibold transition-colors"
-          >
-            الطفل معي بأمان
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={onArrivedAtChild}
+          className="w-full py-3.5 px-5 rounded-full bg-[#34C759] hover:bg-[#2EB350] text-white font-bold text-sm sm:text-base shadow-[0_10px_24px_rgba(0,0,0,0.18)] flex items-center justify-center gap-2 transition-transform active:scale-95"
+        >
+          <CheckCircle2 className="w-5 h-5" strokeWidth={2.2} />
+          <span>تم الوصول للطفل</span>
+        </button>
       </div>
     </div>
   );
