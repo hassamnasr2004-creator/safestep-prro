@@ -28,10 +28,7 @@ interface ParentLockedViewProps {
   onArrivedAtChild: () => void;
   onExpandAlert: () => void;
   onCalibrateNow: () => void;
-  onRefreshGps?: (forceLive?: boolean) => Promise<GpsPoint | null> | void;
-  onSetManualLocation?: (lat: number, lng: number) => void;
-  onUnlockToLiveGps?: () => void;
-  isLocationPinned?: boolean;
+  onRefreshGps?: () => Promise<GpsPoint | null> | void;
   onMoveChildToLocation?: (bandId: string, lat: number, lng: number) => void;
   onMoveChildDirection?: (northMeters: number, eastMeters: number) => void;
   onReturnChildToParent?: () => void;
@@ -41,7 +38,7 @@ interface ParentLockedViewProps {
   isParentManualMoving?: boolean;
   stepCount?: number;
   walkingSensorEnabled?: boolean;
-  motionPermNeeded?: boolean;
+  onStartLiveTracking?: () => void;
   onToggleWalkingSensor?: () => void;
 }
 
@@ -63,9 +60,6 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   onExpandAlert,
   onCalibrateNow,
   onRefreshGps,
-  onSetManualLocation,
-  onUnlockToLiveGps,
-  isLocationPinned = false,
   onMoveChildToLocation,
   onMoveChildDirection,
   onReturnChildToParent,
@@ -75,11 +69,10 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   isParentManualMoving,
   stepCount = 0,
   walkingSensorEnabled = false,
-  motionPermNeeded = false,
+  onStartLiveTracking,
   onToggleWalkingSensor,
 }) => {
   const [showPin, setShowPin] = useState(false);
-  const [pinModeOpen, setPinModeOpen] = useState(false);
 
   const childName = session?.childName || `سوار ${bandId}`;
   const safeRadius = session?.safeRadiusMeters ?? 6;
@@ -101,6 +94,8 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         gpsReady={Boolean(parentPos)}
         activeAlert={activeAlert}
         distanceMeters={distanceMeters}
+        safeRadiusMeters={safeRadius}
+        stepCount={stepCount}
         childName={childName}
         onClickAlert={onExpandAlert}
       />
@@ -117,9 +112,6 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         exitGates={session?.exitGates || []}
         onCalibrateNow={onCalibrateNow}
         onRefreshGps={onRefreshGps}
-        onSetManualLocation={onSetManualLocation}
-        onUnlockToLiveGps={onUnlockToLiveGps}
-        isLocationPinned={isLocationPinned}
         onMoveChildToLocation={onMoveChildToLocation}
         onMoveChildDirection={onMoveChildDirection}
         onReturnChildToParent={onReturnChildToParent}
@@ -130,16 +122,16 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         onArrivedAtChild={onArrivedAtChild}
         stepCount={stepCount}
         walkingSensorEnabled={walkingSensorEnabled}
-        motionPermNeeded={motionPermNeeded}
+        onStartLiveTracking={onStartLiveTracking}
         onToggleWalkingSensor={onToggleWalkingSensor}
+        showStartTrackingCta={!walkingSensorEnabled && session?.status !== 'returned'}
         hideBottomStatusOnMobile={true}
-        onPinModeChange={setPinModeOpen}
-        bottomBarOffsetClass="bottom-5"
+        hasActiveChild={true}
+        bottomBarOffsetClass="bottom-[184px]"
       />
 
       {/* Locked Parent Bottom Floating Card */}
-      {!pinModeOpen && (
-      <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[1150] w-[calc(100vw-1.5rem)] max-w-md ios-glass rounded-[28px] p-4 sm:p-5 space-y-3.5">
+      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[1150] w-[calc(100vw-1.5rem)] max-w-md ios-glass rounded-[28px] p-4 sm:p-5 space-y-3.5">
         {session?.status === 'returned' ? (
           <div className="flex items-center justify-center gap-2 py-2 text-sm font-bold text-[#34C759]">
             <ShieldCheck className="w-5 h-5" strokeWidth={2} />
@@ -154,7 +146,7 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
                   {gpsError
                     ? gpsError
                     : distanceMeters !== null
-                    ? `المسافة الحالية ${formatDistanceArabic(distanceMeters)} • الحد الآمن ${safeRadius} م`
+                    ? `الخطوات: ${stepCount} • المسافة ${formatDistanceArabic(distanceMeters)} (المسموح ${safeRadius} م)`
                     : 'جارٍ استقبال موقع السوار'}
                 </p>
               </div>
@@ -163,7 +155,7 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
                 {onToggleWalkingSensor && (
                   <button
                     type="button"
-                    onClick={onToggleWalkingSensor}
+                    onClick={walkingSensorEnabled ? onToggleWalkingSensor : onStartLiveTracking || onToggleWalkingSensor}
                     className={`px-2.5 py-1.5 rounded-full text-[11px] font-bold tabular-nums flex items-center gap-1 transition-all active:scale-95 ${
                       walkingSensorEnabled
                         ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.28)]'
@@ -171,7 +163,7 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
                     }`}
                   >
                     <Footprints className="w-3.5 h-3.5" strokeWidth={2.1} />
-                    <span>{walkingSensorEnabled ? stepLabel : 'تفعيل المشي'}</span>
+                    <span>{walkingSensorEnabled ? stepLabel : 'تفعيل الخطوات'}</span>
                   </button>
                 )}
                 <div
@@ -218,7 +210,6 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
           </>
         )}
       </div>
-      )}
 
       <RedAlertOverlay
         alertKind={activeAlert}

@@ -202,8 +202,8 @@ export function createDefaultExitGatesAround(anchor: GpsPoint): ExitGatePoint[] 
 }
 
 export function formatDistanceArabic(meters: number): string {
-  if (!Number.isFinite(meters) || meters < 0.8) return '0 م';
-  if (meters < 10) {
+  if (!Number.isFinite(meters) || meters < 0.05) return '0.0 م';
+  if (meters < 100) {
     return `${meters.toFixed(1)} م`;
   }
   return `${Math.round(meters)} م`;

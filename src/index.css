@@ -20,6 +20,16 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Strip Leaflet default white 12px divIcon box on custom markers */
+.safestep-leaflet-div-icon {
+  background: transparent !important;
+  border: none !important;
+}
+
+.leaflet-container {
+  font-family: 'Alexandria', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
 /* Clean Apple-style floating glass surface */
 .ios-glass {
   background: rgba(255, 255, 255, 0.82);

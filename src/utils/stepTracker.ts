@@ -1,20 +1,19 @@
 import { GpsPoint } from '../types/safestep';
-import { offsetMeters } from './geo';
+import { haversineMeters } from './geo';
 
 export const AVERAGE_STEP_METERS = 0.72;
-const MIN_STEP_INTERVAL_MS = 380; // Human walking max cadence (~2.6 steps/s)
-const MAX_RHYTHM_GAP_MS = 1050; // Consecutive real walking strides occur within ~1s
-const REQUIRED_CONSECUTIVE_STRIDES = 3; // Require 3 rhythmic strides before committing movement (blocks screen taps & tilts!)
-const MAX_ROTATION_DEG_PER_SEC = 95; // Reject phone pickup, tilting, or rotating gestures
-const LINEAR_STEP_PEAK_MPS2 = 1.65; // Genuine footstrike peak (linear acceleration)
-const LINEAR_STEP_VALLEY_MPS2 = 0.45;
-const GRAVITY_STEP_PEAK_MPS2 = 1.85; // Genuine footstrike peak (gravity-subtracted)
-const GRAVITY_STEP_VALLEY_MPS2 = 0.45;
+const GRAVITY_ALPHA = 0.85; // Low-pass gravity filter: g = 0.85 * g + 0.15 * accIncludingGravity
+const STEP_PEAK_THRESHOLD_MPS2 = 1.6; // Must cross above 1.6 m/s^2
+const STEP_VALLEY_THRESHOLD_MPS2 = 0.85; // Must drop back below 0.85 m/s^2
+const MIN_STEP_INTERVAL_MS = 350; // Strict minimum human stride interval
+const MAX_STEP_INTERVAL_MS = 1800; // Strict maximum stride interval for rhythmic walking
+const METERS_PER_DEGREE_LAT = 111320;
 
 export interface StepUpdateEvent {
   stepCount: number;
   headingDeg: number;
   stepLengthMeters: number;
+  distanceFromAnchorMeters: number;
   nextPos: GpsPoint;
 }
 
@@ -54,22 +53,36 @@ export async function requestMotionSensorPermission(): Promise<boolean> {
 }
 
 /**
- * Rhythm-Locked Pedestrian Dead Reckoning (PDR) Step & Compass Tracker.
- * Eliminates phantom steps from screen taps, hand tremor, or passing the phone around by
- * requiring gyroscope stability + 3 consecutive rhythmic footstrikes (380ms–1050ms cadence)
- * before advancing live coordinates.
+ * Precision Peak-Valley Physical Step Counter & Live Compass Dead-Reckoning Tracker.
+ *
+ * 1) Isolates linear acceleration with low-pass gravity filter:
+ *    g = 0.85 * g + 0.15 * accIncludingGravity
+ *    linearMag = hypot(ax - gx, ay - gy, az - gz)
+ * 2) Counts +1 real step ONLY on a complete peak (> 1.6 m/s^2) -> valley (< 0.85 m/s^2)
+ *    footstep wave with stride interval strictly between 350ms and 1800ms.
+ *    Sitting still / holding phone stationary = strictly 0 steps & 0.0 m.
+ * 3) Advances live coordinates smoothly by 0.72m per step along the live compass heading:
+ *    dLat = (0.72 * cos(headingRad)) / 111320
+ *    dLng = (0.72 * sin(headingRad)) / (111320 * cos(anchorLat * PI / 180))
  */
 export class StepDeadReckoningTracker {
   private active = false;
   private stepCount = 0;
   private headingDeg = 0;
   private hasCompass = false;
-  private lastPeakAt = 0;
-  private consecutiveCadenceHits = 0;
-  private walkingLocked = false;
-  private gravityEstimate: number | null = null;
-  private smoothedDynamic = 0;
-  private peakArmed = true;
+
+  // Low-pass gravity vector
+  private gx: number | null = null;
+  private gy: number | null = null;
+  private gz: number | null = null;
+
+  // Peak-Valley wave detector state
+  private inPeak = false;
+  private lastWaveCompletedAt = 0;
+  private hasPrimedWave = false;
+
+  // Anchor & live moving position
+  private anchorPos: GpsPoint | null = null;
   private currentPos: GpsPoint | null = null;
   private onStep: (ev: StepUpdateEvent) => void;
 
@@ -79,16 +92,31 @@ export class StepDeadReckoningTracker {
 
   public syncAnchor(pos: GpsPoint | null, resetSteps = false): void {
     if (pos) {
+      if (!this.anchorPos || resetSteps) {
+        this.anchorPos = { ...pos };
+      }
       this.currentPos = { ...pos };
     }
     if (resetSteps) {
       this.stepCount = 0;
-      this.lastPeakAt = 0;
-      this.consecutiveCadenceHits = 0;
-      this.walkingLocked = false;
-      this.smoothedDynamic = 0;
-      this.peakArmed = true;
+      this.inPeak = false;
+      this.lastWaveCompletedAt = 0;
+      this.hasPrimedWave = false;
+      this.gx = null;
+      this.gy = null;
+      this.gz = null;
     }
+  }
+
+  /**
+   * Gently fuses a verified outdoor high-accuracy GPS fix (accuracy <= 12m) into the live position
+   * without resetting the anchor or step counter.
+   */
+  public fuseOutdoorPosition(pos: GpsPoint): void {
+    if (!this.anchorPos) {
+      this.anchorPos = { ...pos };
+    }
+    this.currentPos = { ...pos, steps: this.stepCount };
   }
 
   public isRunning(): boolean {
@@ -123,32 +151,43 @@ export class StepDeadReckoningTracker {
     }
   };
 
-  private commitSteps(countToAdvance: number, now: number): void {
-    if (!this.currentPos || countToAdvance <= 0) return;
+  private advanceBySteps(stepsToAdd: number, now: number): void {
+    if (!this.currentPos || stepsToAdd <= 0) return;
 
-    this.stepCount += countToAdvance;
-    const totalDist = AVERAGE_STEP_METERS * countToAdvance;
-    const rad = (this.headingDeg * Math.PI) / 180;
-    const northM = Math.cos(rad) * totalDist;
-    const eastM = Math.sin(rad) * totalDist;
-    const shifted = offsetMeters(this.currentPos, northM, eastM);
+    const anchorLat = this.anchorPos?.lat ?? this.currentPos.lat;
+    const stepDistance = AVERAGE_STEP_METERS * stepsToAdd;
+    const headingRad = (this.headingDeg * Math.PI) / 180;
+    const cosAnchorLat = Math.max(0.01, Math.cos((anchorLat * Math.PI) / 180));
+
+    const dLat = (stepDistance * Math.cos(headingRad)) / METERS_PER_DEGREE_LAT;
+    const dLng = (stepDistance * Math.sin(headingRad)) / (METERS_PER_DEGREE_LAT * cosAnchorLat);
+
+    this.stepCount += stepsToAdd;
+
+    const nextLat = this.currentPos.lat + dLat;
+    const nextLng = this.currentPos.lng + dLng;
+    const distFromAnchor = this.anchorPos
+      ? haversineMeters(this.anchorPos, { lat: nextLat, lng: nextLng })
+      : this.stepCount * AVERAGE_STEP_METERS;
 
     const nextPos: GpsPoint = {
-      lat: shifted.lat,
-      lng: shifted.lng,
-      accuracy: Math.min(this.currentPos.accuracy, 4),
+      lat: nextLat,
+      lng: nextLng,
+      accuracy: Math.min(this.currentPos.accuracy || 4, 4),
       speed: AVERAGE_STEP_METERS / 0.55,
       ts: now,
       isCoarse: false,
       steps: this.stepCount,
       moved: true,
+      distanceMeters: Number(distFromAnchor.toFixed(2)),
     };
     this.currentPos = nextPos;
 
     this.onStep({
       stepCount: this.stepCount,
       headingDeg: this.headingDeg,
-      stepLengthMeters: totalDist,
+      stepLengthMeters: stepDistance,
+      distanceFromAnchorMeters: distFromAnchor,
       nextPos,
     });
   }
@@ -157,91 +196,80 @@ export class StepDeadReckoningTracker {
     if (!this.active || !this.currentPos) return;
 
     const now = Date.now();
+    let linearMag = 0;
 
-    // 1. Reset walking cadence lock if user paused walking for > 1.2s
-    if (this.lastPeakAt > 0 && now - this.lastPeakAt > MAX_RHYTHM_GAP_MS + 150) {
-      this.consecutiveCadenceHits = 0;
-      this.walkingLocked = false;
-    }
-
-    // 2. Reject phone pickup, tilting, or wrist rotation via gyroscope rotationRate
-    const rot = event.rotationRate;
-    if (rot) {
-      const totalRot =
-        Math.abs(rot.alpha || 0) + Math.abs(rot.beta || 0) + Math.abs(rot.gamma || 0);
-      if (totalRot > MAX_ROTATION_DEG_PER_SEC) {
+    const accG = event.accelerationIncludingGravity;
+    if (
+      accG &&
+      typeof accG.x === 'number' &&
+      typeof accG.y === 'number' &&
+      typeof accG.z === 'number'
+    ) {
+      if (this.gx === null || this.gy === null || this.gz === null) {
+        this.gx = accG.x;
+        this.gy = accG.y;
+        this.gz = accG.z;
         return;
       }
-    }
-
-    let rawDynamic = 0;
-    let peakThreshold = GRAVITY_STEP_PEAK_MPS2;
-    let valleyThreshold = GRAVITY_STEP_VALLEY_MPS2;
-
-    const lin = event.acceleration;
-    if (
-      lin &&
-      typeof lin.x === 'number' &&
-      typeof lin.y === 'number' &&
-      typeof lin.z === 'number' &&
-      (Math.abs(lin.x) > 0.01 || Math.abs(lin.y) > 0.01 || Math.abs(lin.z) > 0.01)
-    ) {
-      rawDynamic = Math.sqrt(lin.x * lin.x + lin.y * lin.y + lin.z * lin.z);
-      peakThreshold = LINEAR_STEP_PEAK_MPS2;
-      valleyThreshold = LINEAR_STEP_VALLEY_MPS2;
+      this.gx = GRAVITY_ALPHA * this.gx + (1 - GRAVITY_ALPHA) * accG.x;
+      this.gy = GRAVITY_ALPHA * this.gy + (1 - GRAVITY_ALPHA) * accG.y;
+      this.gz = GRAVITY_ALPHA * this.gz + (1 - GRAVITY_ALPHA) * accG.z;
+      linearMag = Math.hypot(accG.x - this.gx, accG.y - this.gy, accG.z - this.gz);
     } else {
-      const accG = event.accelerationIncludingGravity;
+      const lin = event.acceleration;
       if (
-        !accG ||
-        typeof accG.x !== 'number' ||
-        typeof accG.y !== 'number' ||
-        typeof accG.z !== 'number'
+        !lin ||
+        typeof lin.x !== 'number' ||
+        typeof lin.y !== 'number' ||
+        typeof lin.z !== 'number'
       ) {
         return;
       }
-      const totalMag = Math.sqrt(accG.x * accG.x + accG.y * accG.y + accG.z * accG.z);
-      if (this.gravityEstimate === null) {
-        this.gravityEstimate = totalMag;
-        return;
-      }
-      this.gravityEstimate = 0.92 * this.gravityEstimate + 0.08 * totalMag;
-      rawDynamic = Math.abs(totalMag - this.gravityEstimate);
+      linearMag = Math.hypot(lin.x, lin.y, lin.z);
     }
 
-    // 3. Light low-pass smoothing to kill single-sample tap spikes
-    this.smoothedDynamic = 0.55 * this.smoothedDynamic + 0.45 * rawDynamic;
-
-    if (!this.peakArmed) {
-      if (this.smoothedDynamic < valleyThreshold) {
-        this.peakArmed = true;
+    // Peak-Valley state machine:
+    // 1. Detect peak crossing above 1.6 m/s^2
+    if (!this.inPeak) {
+      if (linearMag > STEP_PEAK_THRESHOLD_MPS2) {
+        this.inPeak = true;
       }
       return;
     }
 
-    if (this.smoothedDynamic >= peakThreshold) {
-      const dt = this.lastPeakAt > 0 ? now - this.lastPeakAt : Infinity;
+    // 2. Complete the footstep wave ONLY when acceleration drops back below 0.85 m/s^2
+    if (linearMag < STEP_VALLEY_THRESHOLD_MPS2) {
+      this.inPeak = false;
+
+      if (this.lastWaveCompletedAt === 0) {
+        // First wave arms cadence verification so an isolated desk bump stays strictly at 0 steps
+        this.lastWaveCompletedAt = now;
+        this.hasPrimedWave = true;
+        return;
+      }
+
+      const dt = now - this.lastWaveCompletedAt;
+
+      // Reject high-frequency tremor / double-bounce (< 350ms)
       if (dt < MIN_STEP_INTERVAL_MS) {
         return;
       }
 
-      this.peakArmed = false;
-      this.lastPeakAt = now;
-
-      if (dt <= MAX_RHYTHM_GAP_MS) {
-        this.consecutiveCadenceHits += 1;
-      } else {
-        this.consecutiveCadenceHits = 1;
-        this.walkingLocked = false;
+      // If pause > 1800ms, re-arm cadence cleanly without counting a random isolated bump
+      if (dt > MAX_STEP_INTERVAL_MS) {
+        this.lastWaveCompletedAt = now;
+        this.hasPrimedWave = true;
+        return;
       }
 
-      // 4. Only commit displacement once 3 rhythmic walking strides confirm real walking!
-      if (!this.walkingLocked) {
-        if (this.consecutiveCadenceHits >= REQUIRED_CONSECUTIVE_STRIDES) {
-          this.walkingLocked = true;
-          this.commitSteps(REQUIRED_CONSECUTIVE_STRIDES, now);
-        }
+      // Strict human walking cadence (350ms <= dt <= 1800ms): count real steps!
+      this.lastWaveCompletedAt = now;
+      if (this.hasPrimedWave) {
+        this.hasPrimedWave = false;
+        // Commit both the confirmed first stride and this stride (2 real steps)
+        this.advanceBySteps(2, now);
       } else {
-        this.commitSteps(1, now);
+        this.advanceBySteps(1, now);
       }
     }
   };
@@ -249,11 +277,12 @@ export class StepDeadReckoningTracker {
   public start(): void {
     if (this.active || typeof window === 'undefined') return;
     this.active = true;
-    this.consecutiveCadenceHits = 0;
-    this.walkingLocked = false;
-    this.lastPeakAt = 0;
-    this.smoothedDynamic = 0;
-    this.peakArmed = true;
+    this.inPeak = false;
+    this.lastWaveCompletedAt = 0;
+    this.hasPrimedWave = false;
+    this.gx = null;
+    this.gy = null;
+    this.gz = null;
     window.addEventListener('devicemotion', this.handleMotion, { passive: true });
     window.addEventListener('deviceorientationabsolute', this.handleOrientation as EventListener, {
       passive: true,
@@ -264,9 +293,9 @@ export class StepDeadReckoningTracker {
   public stop(): void {
     if (!this.active || typeof window === 'undefined') return;
     this.active = false;
-    this.consecutiveCadenceHits = 0;
-    this.walkingLocked = false;
-    this.lastPeakAt = 0;
+    this.inPeak = false;
+    this.lastWaveCompletedAt = 0;
+    this.hasPrimedWave = false;
     window.removeEventListener('devicemotion', this.handleMotion);
     window.removeEventListener(
       'deviceorientationabsolute',

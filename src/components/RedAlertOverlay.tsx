@@ -42,24 +42,24 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
   if (!alertKind || minimizedToMap) return null;
 
   const bandStyle = BAND_STYLE_MAP[childStyleId] || BAND_STYLE_MAP.midnight;
-  const formattedMeters =
-    distanceMeters !== null ? Math.max(1, Math.round(distanceMeters)) : 0;
+  const exactNumber =
+    distanceMeters !== null ? Math.max(0.1, distanceMeters).toFixed(1) : '0.0';
   const exactText =
-    distanceMeters !== null ? formatDistanceArabic(distanceMeters) : '0 م';
+    distanceMeters !== null ? formatDistanceArabic(distanceMeters) : '0.0 م';
 
   const headline =
     alertKind === 'tamper'
       ? 'تحذير أمني: محاولة فك سوار طفلك بدون تصريح'
       : alertKind === 'exit_gate'
-      ? `تحذير فوري: ${childName} يقترب من بوابة الخروج`
-      : `تحذير: طفلك ${childName} تجاوز المنطقة الآمنة`;
+      ? `تحذير فوري: طفلك ${childName} يقترب من بوابة الخروج — على بُعد ${exactNumber} متر منك`
+      : `تحذير: طفلك ${childName} على بُعد ${exactNumber} متر منك`;
 
   const subtext =
     alertKind === 'tamper'
       ? 'يرجى التحقق من السوار والتوجه للطفل فوراً'
       : safeRadiusMeters !== undefined && distanceMeters !== null
-      ? `يبعد الآن ${exactText} • الحد المسموح ${safeRadiusMeters} م`
-      : `على بُعد ${formattedMeters} متر منك`;
+      ? `تجاوز المسافة المسموح بها (${safeRadiusMeters} م)`
+      : `خارج النطاق الآمن`;
 
   return (
     <div

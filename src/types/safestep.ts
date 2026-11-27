@@ -20,6 +20,7 @@ export interface GpsPoint {
   isCoarse?: boolean;
   steps?: number;
   moved?: boolean;
+  distanceMeters?: number;
 }
 
 export interface CalibrationState {
