@@ -2,18 +2,23 @@ import React from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Compass,
   Navigation,
   ShieldAlert,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { ActiveAlertKind } from '../types/safestep';
+import { ActiveAlertKind, BandStyleId } from '../types/safestep';
+import { BAND_STYLE_MAP } from '../data/safestepData';
 import { formatDistanceArabic } from '../utils/geo';
 
 interface RedAlertOverlayProps {
   alertKind: ActiveAlertKind | null;
   childName: string;
+  childStyleId?: BandStyleId;
   distanceMeters: number | null;
+  safeRadiusMeters?: number;
+  arabicDirection?: string;
   soundSilenced: boolean;
   minimizedToMap: boolean;
   onToggleSilence: () => void;
@@ -24,7 +29,10 @@ interface RedAlertOverlayProps {
 export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
   alertKind,
   childName,
+  childStyleId = 'midnight',
   distanceMeters,
+  safeRadiusMeters,
+  arabicDirection,
   soundSilenced,
   minimizedToMap,
   onToggleSilence,
@@ -33,6 +41,7 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
 }) => {
   if (!alertKind || minimizedToMap) return null;
 
+  const bandStyle = BAND_STYLE_MAP[childStyleId] || BAND_STYLE_MAP.midnight;
   const formattedMeters =
     distanceMeters !== null ? Math.max(1, Math.round(distanceMeters)) : 0;
   const exactText =
@@ -42,45 +51,85 @@ export const RedAlertOverlay: React.FC<RedAlertOverlayProps> = ({
     alertKind === 'tamper'
       ? 'تحذير أمني: محاولة فك سوار طفلك بدون تصريح'
       : alertKind === 'exit_gate'
-      ? `تحذير فوري: طفلك يقترب من بوابة الخروج — يبعد ${formattedMeters} متر عنك`
-      : `تحذير: طفلك ${childName} على بُعد ${formattedMeters} متر منك`;
+      ? `تحذير فوري: ${childName} يقترب من بوابة الخروج`
+      : `تحذير: طفلك ${childName} تجاوز المنطقة الآمنة`;
+
+  const subtext =
+    alertKind === 'tamper'
+      ? 'يرجى التحقق من السوار والتوجه للطفل فوراً'
+      : safeRadiusMeters !== undefined && distanceMeters !== null
+      ? `يبعد الآن ${exactText} • الحد المسموح ${safeRadiusMeters} م`
+      : `على بُعد ${formattedMeters} متر منك`;
 
   return (
     <div
       role="alertdialog"
       aria-modal="true"
       aria-live="assertive"
-      className="no-print fixed inset-0 z-[2000] ios-alert-pulse backdrop-blur-2xl text-white flex flex-col items-center justify-between px-6 py-10 sm:py-12 text-center"
+      className="no-print fixed inset-0 z-[2000] ios-alert-pulse backdrop-blur-2xl text-white flex flex-col items-center justify-between px-6 py-8 sm:py-12 text-center overflow-y-auto"
     >
-      {/* Top Pill */}
+      {/* Top Child Wristband Identity Pill */}
       <div className="w-full max-w-md flex items-center justify-center">
-        <div className="px-4 py-1.5 rounded-full bg-white/15 border border-white/25 text-xs font-semibold">
-          {childName}
+        <div className="pl-4 pr-1.5 py-1.5 rounded-full bg-white/15 border border-white/30 backdrop-blur-md flex items-center gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.16)]">
+          <span className="w-8 h-8 rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0">
+            <img
+              src={bandStyle.imageUrl}
+              alt={childName}
+              referrerPolicy="no-referrer"
+              className="w-6 h-6 object-contain mix-blend-multiply"
+            />
+          </span>
+          <div className="text-right">
+            <p className="text-xs font-bold leading-tight">{childName}</p>
+            <p className="text-[10px] text-white/80 font-medium leading-tight">
+              {alertKind === 'tamper' ? 'تنبيه أمان فوري' : 'خارج النطاق الآمن'}
+            </p>
+          </div>
         </div>
       </div>
 
-      {/* Center Alert Message */}
-      <div className="max-w-lg space-y-6 flex flex-col items-center">
-        <div className="w-24 h-24 rounded-full bg-white/15 border border-white/30 flex items-center justify-center shadow-[0_16px_40px_rgba(0,0,0,0.2)]">
-          {alertKind === 'tamper' ? (
-            <ShieldAlert className="w-12 h-12 text-white" strokeWidth={1.8} />
-          ) : (
-            <AlertTriangle className="w-12 h-12 text-white" strokeWidth={1.8} />
-          )}
+      {/* Center Alert Emblem, Live Distance & Direction */}
+      <div className="max-w-lg space-y-5 flex flex-col items-center my-4">
+        <div className="relative w-28 h-28 flex items-center justify-center">
+          <span className="ios-alert-ring absolute inset-0 rounded-full border-2 border-white/55 pointer-events-none" />
+          <span
+            className="ios-alert-ring absolute inset-0 rounded-full border-2 border-white/35 pointer-events-none"
+            style={{ animationDelay: '0.7s' }}
+          />
+          <div className="relative w-24 h-24 rounded-full bg-white/20 border-2 border-white/40 flex items-center justify-center shadow-[0_16px_44px_rgba(0,0,0,0.25)]">
+            {alertKind === 'tamper' ? (
+              <ShieldAlert className="w-12 h-12 text-white" strokeWidth={1.9} />
+            ) : (
+              <AlertTriangle className="w-12 h-12 text-white" strokeWidth={1.9} />
+            )}
+          </div>
         </div>
 
-        <h1 className="text-2xl sm:text-3xl font-bold leading-snug tracking-tight">
-          {headline}
-        </h1>
+        <div className="space-y-2">
+          <h1 className="text-2xl sm:text-3xl font-bold leading-snug tracking-tight">
+            {headline}
+          </h1>
+          <p className="text-sm sm:text-base text-white/90 font-medium tabular-nums">
+            {subtext}
+          </p>
+        </div>
 
         {alertKind !== 'tamper' && distanceMeters !== null && (
-          <div className="px-6 py-3 rounded-full bg-white/15 border border-white/25 font-bold text-3xl tabular-nums">
-            {exactText}
+          <div className="flex flex-col items-center gap-2.5">
+            <div className="px-7 py-3 rounded-full bg-white text-[#FF3B30] font-extrabold text-3xl sm:text-4xl tabular-nums shadow-[0_14px_34px_rgba(0,0,0,0.22)]">
+              {exactText}
+            </div>
+            {arabicDirection && (
+              <div className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-white/15 border border-white/25 text-xs sm:text-sm font-semibold">
+                <Compass className="w-4 h-4 shrink-0" strokeWidth={2} />
+                <span>اتجه {arabicDirection} للوصول إلى {childName}</span>
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* Bottom Action Pills: الرجوع للطفل + تم الوصول للطفل + كتم الصوت */}
+      {/* Bottom Action Pills: الرجوع للطفل + كتم الصوت + تم الوصول للطفل */}
       <div className="w-full max-w-sm space-y-3">
         <div className="flex items-center gap-2.5">
           <button

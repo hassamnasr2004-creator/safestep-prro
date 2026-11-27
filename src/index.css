@@ -63,6 +63,21 @@
   animation: alertBreath 1.4s ease-in-out infinite;
 }
 
+@keyframes alertShockwave {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(2.05);
+    opacity: 0;
+  }
+}
+
+.ios-alert-ring {
+  animation: alertShockwave 1.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
 @keyframes childAlertHalo {
   0% {
     transform: scale(0.95);

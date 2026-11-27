@@ -33,6 +33,7 @@ import {
 } from './utils/audioAlerts';
 import {
   applyCalibrationToChild,
+  bearingToArabicDirection,
   computeBearingDegrees,
   formatDistanceArabic,
   haversineMeters,
@@ -343,12 +344,22 @@ export default function App() {
               childFiltersRef.current[bandId].seed(exists.childPos);
             }
           }
-          // When remote wristband sends live step-tracked movement, seed directly so step displacement is instantaneous
+          // When remote wristband/booth sends live moved coordinates, seed directly & drop stale anchoredPoint
           const filtered =
             pos.moved && (pos.steps || 0) >= 1
               ? { ...childFiltersRef.current[bandId].seed(pos), steps: pos.steps, moved: true }
               : { ...childFiltersRef.current[bandId].update(pos), steps: pos.steps, moved: pos.moved };
-          return prev.map((s) => (s.bandId === bandId ? { ...s, childPos: filtered } : s));
+          return prev.map((s) => {
+            if (s.bandId !== bandId) return s;
+            const nextCal = pos.moved
+              ? pos.accuracy <= 5
+                ? null
+                : s.calibration
+                ? { ...s.calibration, anchoredPoint: null }
+                : null
+              : s.calibration;
+            return { ...s, childPos: filtered, calibration: nextCal };
+          });
         });
       },
       onParentPos: (bandId, pos, fromSelf) => {
@@ -882,26 +893,26 @@ export default function App() {
     return applyCalibrationToChild(rawChild, trackedSession.calibration);
   }, [route.mode, myGpsPos, parentNavPos, trackedSession]);
 
-  // Detect whether genuine physical movement has occurred (Real footsteps OR Directional Pad OR verified outdoor walking GNSS)
+  // Detect whether genuine physical/interactive movement has occurred (Footsteps, Map Drag, Arrows, or walking GNSS)
   const hasGenuineMovement = useMemo(() => {
     if (parentNavPos) return true;
-    const parentStepped = Boolean(effectiveParentPos?.moved && (effectiveParentPos.steps || 0) >= 2);
-    const childStepped = Boolean(effectiveChildPos?.moved && (effectiveChildPos.steps || 0) >= 2);
+    const parentStepped = Boolean(effectiveParentPos?.moved);
+    const childStepped = Boolean(effectiveChildPos?.moved);
     if (parentStepped || childStepped) return true;
 
     const parentOutdoorWalk = Boolean(
       effectiveParentPos &&
         !isCoarseFix(effectiveParentPos) &&
-        effectiveParentPos.accuracy <= 12 &&
+        effectiveParentPos.accuracy <= 15 &&
         typeof effectiveParentPos.speed === 'number' &&
-        effectiveParentPos.speed >= 0.9
+        effectiveParentPos.speed >= 0.65
     );
     const childOutdoorWalk = Boolean(
       effectiveChildPos &&
         !isCoarseFix(effectiveChildPos) &&
-        effectiveChildPos.accuracy <= 12 &&
+        effectiveChildPos.accuracy <= 15 &&
         typeof effectiveChildPos.speed === 'number' &&
-        effectiveChildPos.speed >= 0.9
+        effectiveChildPos.speed >= 0.65
     );
     return parentOutdoorWalk || childOutdoorWalk;
   }, [parentNavPos, effectiveParentPos, effectiveChildPos]);
@@ -925,15 +936,15 @@ export default function App() {
       confirmedSafeAtByBand[bandId] || 0
     );
     const remoteParentWalked =
-      Boolean(effectiveParentPos?.moved && (effectiveParentPos.steps || 0) >= 2) &&
-      (effectiveParentPos?.ts || 0) > confirmedAt + 1500;
+      Boolean(effectiveParentPos?.moved) &&
+      (effectiveParentPos?.ts || 0) > confirmedAt + 1200;
     const remoteChildWalked =
-      Boolean(effectiveChildPos?.moved && (effectiveChildPos.steps || 0) >= 2) &&
-      (effectiveChildPos?.ts || 0) > confirmedAt + 1500;
+      Boolean(effectiveChildPos?.moved) &&
+      (effectiveChildPos?.ts || 0) > confirmedAt + 1200;
 
     if (
       (remoteParentWalked || remoteChildWalked) &&
-      liveDistanceMeters > trackedSession.safeRadiusMeters + 0.3
+      liveDistanceMeters > trackedSession.safeRadiusMeters
     ) {
       clearAlertSuppression(bandId);
       setSafeLockByBand((prev) => ({ ...prev, [bandId]: false }));
@@ -947,7 +958,10 @@ export default function App() {
     effectiveChildPos,
   ]);
 
-  // Motion-Gated Alert Verification (ZERO false alerts while sitting in the same spot!)
+  // Precision Alert Verification:
+  // 1) Instant deterministic Red Alert on footsteps, map drag, 1-tap placement, or directional arrows
+  // 2) Reliable 1.2s sustained breach confirmation for real 2-phone GPS walking (even if speed === null)
+  // 3) ZERO false alerts while standing still at 0 م!
   useEffect(() => {
     if (!trackedSession || trackedSession.status !== 'active') {
       setVerifiedGpsBreach(false);
@@ -955,41 +969,36 @@ export default function App() {
     }
 
     const bandId = trackedSession.bandId;
-    if (safeLockByBand[bandId]) {
+    if (safeLockByBand[bandId] || liveDistanceMeters === null) {
       setVerifiedGpsBreach(false);
       return;
     }
 
-    // CRITICAL: Never fire a distance Red Alert while stationary!
-    if (!hasGenuineMovement || liveDistanceMeters === null) {
-      setVerifiedGpsBreach(false);
-      return;
-    }
-
-    const stepDriven =
+    const stepOrManualDriven =
       Boolean(parentNavPos) ||
-      Boolean(effectiveParentPos?.moved && (effectiveParentPos.steps || 0) >= 2) ||
-      Boolean(effectiveChildPos?.moved && (effectiveChildPos.steps || 0) >= 2);
+      Boolean(effectiveParentPos?.moved) ||
+      Boolean(effectiveChildPos?.moved);
 
-    // Real-time step tracking OR Directional Pad: immediate deterministic response the instant distance crosses limit
-    if (stepDriven) {
-      setVerifiedGpsBreach(liveDistanceMeters > trackedSession.safeRadiusMeters + 0.25);
+    // Real-time footsteps, map drag, or directional arrows: trigger the EXACT instant child crosses safeRadiusMeters!
+    if (stepOrManualDriven) {
+      setVerifiedGpsBreach(liveDistanceMeters > trackedSession.safeRadiusMeters);
       return;
     }
 
-    // Outdoor GNSS walking speed mode: confirm sustained breach for 2.0s before firing
+    // Real 2-phone GPS walking (even when browser reports speed === null and motion sensors aren't granted):
+    // Confirm sustained high-accuracy separation outside safeRadiusMeters for 1.2s before firing
     const bothAccurate = !isCoarseFix(effectiveParentPos) && !isCoarseFix(effectiveChildPos);
-    const isRawBreach =
-      bothAccurate && liveDistanceMeters > trackedSession.safeRadiusMeters + 0.8;
+    const isRealGpsBreach =
+      bothAccurate && liveDistanceMeters > trackedSession.safeRadiusMeters + 0.5;
 
-    if (!isRawBreach) {
+    if (!isRealGpsBreach) {
       setVerifiedGpsBreach(false);
       return;
     }
 
     const confirmTimer = window.setTimeout(() => {
       setVerifiedGpsBreach(true);
-    }, 2000);
+    }, 1200);
 
     return () => {
       window.clearTimeout(confirmTimer);
@@ -999,7 +1008,6 @@ export default function App() {
     parentNavPos,
     liveDistanceMeters,
     safeLockByBand,
-    hasGenuineMovement,
     effectiveParentPos,
     effectiveChildPos,
   ]);
@@ -1034,28 +1042,15 @@ export default function App() {
 
       const bandMoved =
         Boolean(parentNavPos) ||
-        Boolean(refParent?.moved && (refParent.steps || 0) >= 2) ||
-        Boolean(calibratedChild?.moved && (calibratedChild.steps || 0) >= 2) ||
-        Boolean(
-          refParent &&
-            !isCoarseFix(refParent) &&
-            refParent.accuracy <= 12 &&
-            typeof refParent.speed === 'number' &&
-            refParent.speed >= 0.9
-        ) ||
-        Boolean(
-          calibratedChild &&
-            !isCoarseFix(calibratedChild) &&
-            calibratedChild.accuracy <= 12 &&
-            typeof calibratedChild.speed === 'number' &&
-            calibratedChild.speed >= 0.9
-        );
+        Boolean(refParent?.moved) ||
+        Boolean(calibratedChild?.moved) ||
+        (!isCoarseFix(refParent) && !isCoarseFix(calibratedChild));
 
       const dist =
         refParent && calibratedChild
           ? (() => {
               const d = haversineMeters(refParent, calibratedChild);
-              if (!bandMoved && d < 4.5) return 0;
+              if (!parentNavPos && !refParent?.moved && !calibratedChild?.moved && d < 4.5) return 0;
               return d < 0.6 ? 0 : d;
             })()
           : null;
@@ -1066,11 +1061,13 @@ export default function App() {
       );
       const isBandSafeLocked = Boolean(safeLockByBand[sess.bandId]);
       const hasTamper = sess.tamperActive && (sess.tamperAt || 0) > safeConfirmedAt + 1500;
+      const isMovedExplicitly =
+        Boolean(parentNavPos) || Boolean(refParent?.moved) || Boolean(calibratedChild?.moved);
       const hasDistAlert =
         !isBandSafeLocked &&
         bandMoved &&
         dist !== null &&
-        dist > sess.safeRadiusMeters + 0.25;
+        dist > (isMovedExplicitly ? sess.safeRadiusMeters : sess.safeRadiusMeters + 0.5);
 
       return [
         {
@@ -1094,8 +1091,8 @@ export default function App() {
     trackedSession?.bandId,
   ]);
 
-  // Evaluate live two-way separation alert, user-placed Exit Gate proximity, and Tamper alert (100% deterministic!)
-  const activeAlert: ActiveAlertKind | null = useMemo(() => {
+  // Evaluate live two-way separation alert across tracked child AND any other breaching child (100% deterministic!)
+  const primaryTrackedAlert: ActiveAlertKind | null = useMemo(() => {
     if (!trackedSession || trackedSession.status !== 'active') return null;
 
     const bandId = trackedSession.bandId;
@@ -1129,7 +1126,7 @@ export default function App() {
       if (nearGate) return 'exit_gate';
     }
 
-    // 4. Motion-Gated Verified Distance Breach (zero random glitches while standing still!)
+    // 4. Verified Distance Breach (instant on drag/steps/arrows, 1.2s sustained on real 2-phone GPS)
     if (verifiedGpsBreach) {
       return 'distance';
     }
@@ -1144,11 +1141,49 @@ export default function App() {
     verifiedGpsBreach,
   ]);
 
+  // Multi-child safety net: if ANY other active child crosses the safe radius, surface their alert automatically!
+  const otherBreachingChild = useMemo(() => {
+    if (route.mode !== 'booth' || primaryTrackedAlert) return null;
+    const breaching = allChildrenMapMarkers
+      .filter((m) => m.isAlertActive && m.bandId !== trackedSession?.bandId)
+      .sort((a, b) => (b.distanceMeters || 0) - (a.distanceMeters || 0));
+    if (breaching.length === 0) return null;
+    const top = breaching[0];
+    const sess = activeSessions.find((s) => s.bandId === top.bandId) || null;
+    return sess ? { marker: top, session: sess } : null;
+  }, [route.mode, primaryTrackedAlert, allChildrenMapMarkers, trackedSession?.bandId, activeSessions]);
+
+  const activeAlert: ActiveAlertKind | null = primaryTrackedAlert
+    ? primaryTrackedAlert
+    : otherBreachingChild
+    ? otherBreachingChild.session.tamperActive
+      ? 'tamper'
+      : 'distance'
+    : null;
+
+  const alertingSession = primaryTrackedAlert
+    ? trackedSession
+    : otherBreachingChild?.session || trackedSession;
+
+  const alertDistanceMeters = primaryTrackedAlert
+    ? liveDistanceMeters
+    : otherBreachingChild
+    ? otherBreachingChild.marker.distanceMeters
+    : liveDistanceMeters;
+
+  const alertDirectionArabic = useMemo(() => {
+    const childPoint = primaryTrackedAlert
+      ? effectiveChildPos
+      : otherBreachingChild?.marker.pos || effectiveChildPos;
+    if (!effectiveParentPos || !childPoint) return undefined;
+    return bearingToArabicDirection(computeBearingDegrees(effectiveParentPos, childPoint));
+  }, [primaryTrackedAlert, effectiveParentPos, effectiveChildPos, otherBreachingChild]);
+
   // Manage emergency alarm sound, browser Notification, and Auto-Clear on return
   useEffect(() => {
     if (route.mode === 'wristband') return;
 
-    const bandId = trackedSession?.bandId;
+    const bandId = alertingSession?.bandId;
     const prev = prevAlertKindRef.current;
 
     if (!activeAlert) {
@@ -1172,9 +1207,9 @@ export default function App() {
       setGuidanceActive(false);
       setSoundSilenced(false);
 
-      const childLabel = trackedSession?.childName || 'طفلك';
+      const childLabel = alertingSession?.childName || 'طفلك';
       const distRounded =
-        liveDistanceMeters !== null ? Math.max(1, Math.round(liveDistanceMeters)) : 0;
+        alertDistanceMeters !== null ? Math.max(1, Math.round(alertDistanceMeters)) : 0;
 
       const body =
         activeAlert === 'tamper'
@@ -1206,9 +1241,9 @@ export default function App() {
     soundSilenced,
     guidanceActive,
     route.mode,
-    trackedSession?.bandId,
-    trackedSession?.childName,
-    liveDistanceMeters,
+    alertingSession?.bandId,
+    alertingSession?.childName,
+    alertDistanceMeters,
   ]);
 
   useEffect(() => {
@@ -1333,12 +1368,12 @@ export default function App() {
             s.status === 'active' &&
             now - (externalHighAccWristbandRef.current[s.bandId] || 0) >= 15000
           ) {
-            const unifiedPoint = { ...parentPoint, ts: now };
-            syncRef.current?.publishChildPos(s.bandId, unifiedPoint);
+            syncRef.current?.publishChildPos(s.bandId, cleanParentPoint);
             return {
               ...s,
-              childPos: unifiedPoint,
+              childPos: cleanParentPoint,
               calibration: null,
+              tamperActive: false,
             };
           }
           return s;
@@ -1376,6 +1411,9 @@ export default function App() {
 
   // Action 1 on Red Alert: "الرجوع للطفل" -> Silence alarm & close OS notification into calm directional map guidance
   const handleReturnToChild = useCallback(() => {
+    if (alertingSession && alertingSession.bandId !== trackedSession?.bandId) {
+      setSelectedBandId(alertingSession.bandId);
+    }
     stopEmergencyAlarm();
     closeEmergencyNotification();
     setSoundSilenced(true);
@@ -1384,12 +1422,16 @@ export default function App() {
     if (route.mode === 'booth') {
       setActiveTab('track');
     }
-  }, [route.mode]);
+  }, [route.mode, alertingSession, trackedSession?.bandId]);
 
   // Action 2 on Red Alert & Guidance Card: "تم الوصول للطفل" -> Clear alert, stop alarm, sync 0m reunion across MQTT
   const handleArrivedAtChild = useCallback(() => {
+    if (alertingSession && alertingSession.bandId !== trackedSession?.bandId) {
+      setSelectedBandId(alertingSession.bandId);
+      lockBandSafe(alertingSession.bandId, Date.now(), 45000);
+    }
     performZeroPointCalibration('reunion');
-  }, [performZeroPointCalibration]);
+  }, [performZeroPointCalibration, alertingSession, trackedSession?.bandId, lockBandSafe]);
 
   // Parent Directional Movement: Move Parent pin N/S/E/W in meters while keeping children anchored
   const handleMoveParentDirection = useCallback(
@@ -1427,9 +1469,14 @@ export default function App() {
       // release any prior post-reunion lock so the Red Alert triggers deterministically on cue
       if (trackedSession && effectiveChildPos) {
         const nextDist = haversineMeters(nextParent, effectiveChildPos);
-        if (nextDist > trackedSession.safeRadiusMeters + 0.3 && safeLockByBand[trackedSession.bandId]) {
-          clearAlertSuppression(trackedSession.bandId);
-          setSafeLockByBand((prev) => ({ ...prev, [trackedSession.bandId]: false }));
+        if (nextDist > trackedSession.safeRadiusMeters) {
+          if (safeLockByBand[trackedSession.bandId]) {
+            clearAlertSuppression(trackedSession.bandId);
+            setSafeLockByBand((prev) => ({ ...prev, [trackedSession.bandId]: false }));
+          }
+          setAlertMinimized(false);
+          setGuidanceActive(false);
+          setSoundSilenced(false);
         }
       }
 
@@ -1524,18 +1571,30 @@ export default function App() {
         )
       );
       syncRef.current?.publishChildPos(targetBandId, nextChildPos);
+      syncRef.current?.publishCalibration(targetBandId, {
+        latBias: 0,
+        lngBias: 0,
+        anchoredPoint: null,
+        calibratedAt: now,
+        version: now,
+      });
 
-      // If child moved outside the configured safe radius, release any prior post-reunion lock so Red Alert fires immediately!
+      // If child moved outside the configured safe radius, release any prior post-reunion lock & show Red Alert IMMEDIATELY!
       const refParent = parentNavPos || effectiveParentPos || myGpsPos;
       if (refParent && targetSess) {
         const nextDist = haversineMeters(refParent, nextChildPos);
-        if (nextDist > targetSess.safeRadiusMeters + 0.25 && safeLockByBand[targetBandId]) {
+        if (nextDist > targetSess.safeRadiusMeters) {
           clearAlertSuppression(targetBandId);
           setSafeLockByBand((prev) => ({ ...prev, [targetBandId]: false }));
+          setAlertMinimized(false);
+          setGuidanceActive(false);
+          setSoundSilenced(false);
+        } else {
+          setVerifiedGpsBreach(false);
         }
       }
     },
-    [trackedSession?.bandId, sessions, parentNavPos, effectiveParentPos, myGpsPos, safeLockByBand]
+    [trackedSession?.bandId, sessions, parentNavPos, effectiveParentPos, myGpsPos]
   );
 
   // Move currently selected Child N/S/E/W in meters from its current position
@@ -2049,8 +2108,8 @@ export default function App() {
         connectionStatus={connectionStatus}
         gpsReady={Boolean(myGpsPos)}
         activeAlert={activeAlert}
-        distanceMeters={liveDistanceMeters}
-        childName={trackedSession?.childName}
+        distanceMeters={activeAlert ? alertDistanceMeters : liveDistanceMeters}
+        childName={alertingSession?.childName || trackedSession?.childName}
         onClickAlert={() => {
           setAlertMinimized(false);
           setGuidanceActive(false);
@@ -2313,11 +2372,14 @@ export default function App() {
         activeCount={activeSessions.length}
       />
 
-      {trackedSession && (
+      {alertingSession && (
         <RedAlertOverlay
           alertKind={activeAlert}
-          childName={trackedSession.childName}
-          distanceMeters={liveDistanceMeters}
+          childName={alertingSession.childName}
+          childStyleId={alertingSession.styleId}
+          distanceMeters={alertDistanceMeters}
+          safeRadiusMeters={alertingSession.safeRadiusMeters}
+          arabicDirection={alertDirectionArabic}
           soundSilenced={soundSilenced}
           minimizedToMap={alertMinimized}
           onToggleSilence={() => setSoundSilenced((prev) => !prev)}

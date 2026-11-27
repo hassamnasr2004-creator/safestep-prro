@@ -557,9 +557,28 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
       if (placingGate && onAddExitGate) {
         onAddExitGate(latLng.lat, latLng.lng);
         setPlacingGate(false);
+        return;
+      }
+
+      // 1-tap child positioning on touchscreen while Directional Pad is open in "تحريك الطفل" mode
+      if (navPadOpen && navTarget === 'child' && onMoveChildToLocation) {
+        const selectedMarker =
+          renderedChildren.find((c) => c.isSelected) || renderedChildren[0];
+        if (selectedMarker) {
+          onMoveChildToLocation(selectedMarker.bandId, latLng.lat, latLng.lng);
+        }
       }
     },
-    [pickingMyLocation, onSetManualLocation, placingGate, onAddExitGate]
+    [
+      pickingMyLocation,
+      onSetManualLocation,
+      placingGate,
+      onAddExitGate,
+      navPadOpen,
+      navTarget,
+      onMoveChildToLocation,
+      renderedChildren,
+    ]
   );
 
   const handleSearchPlace = useCallback(
@@ -728,7 +747,9 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
     <div className="relative w-full h-full">
       <div
         className={`relative z-0 isolate w-full h-full ${
-          placingGate || pickingMyLocation ? 'cursor-crosshair' : ''
+          placingGate || pickingMyLocation || (navPadOpen && navTarget === 'child')
+            ? 'cursor-crosshair'
+            : ''
         }`}
       >
         <APIProvider
@@ -1431,6 +1452,31 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               >
                 تحريك الأب
               </button>
+            </div>
+          )}
+
+          {/* Live Safe Distance Progress Bar */}
+          {childPos && distanceMeters !== null && (
+            <div className="space-y-1">
+              <div className="h-1.5 w-full rounded-full bg-black/8 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    distanceMeters > safeRadiusMeters
+                      ? 'bg-[#FF3B30]'
+                      : distanceMeters >= safeRadiusMeters * 0.75
+                      ? 'bg-[#FF9500]'
+                      : 'bg-[#007AFF]'
+                  }`}
+                  style={{
+                    width: `${Math.min(100, Math.round((distanceMeters / Math.max(1, safeRadiusMeters)) * 100))}%`,
+                  }}
+                />
+              </div>
+              {navTarget === 'child' && onMoveChildToLocation && (
+                <p className="text-[10px] text-[#6E6E73] text-center">
+                  اضغط الأسهم أو انقر أي نقطة على الخريطة لتحريك الطفل
+                </p>
+              )}
             </div>
           )}
 

@@ -2,7 +2,11 @@ import React, { useState } from 'react';
 import { Eye, EyeOff, Footprints, KeyRound, ShieldCheck } from 'lucide-react';
 import { ActiveAlertKind, BandSession, GpsPoint } from '../types/safestep';
 import { MqttConnectionStatus } from '../utils/mqttSync';
-import { formatDistanceArabic } from '../utils/geo';
+import {
+  bearingToArabicDirection,
+  computeBearingDegrees,
+  formatDistanceArabic,
+} from '../utils/geo';
 import { DynamicIslandPill } from '../components/DynamicIslandPill';
 import { LiveGpsMap } from '../components/LiveGpsMap';
 import { RedAlertOverlay } from '../components/RedAlertOverlay';
@@ -217,7 +221,14 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
       <RedAlertOverlay
         alertKind={activeAlert}
         childName={childName}
+        childStyleId={session?.styleId}
         distanceMeters={distanceMeters}
+        safeRadiusMeters={safeRadius}
+        arabicDirection={
+          parentPos && childPos
+            ? bearingToArabicDirection(computeBearingDegrees(parentPos, childPos))
+            : undefined
+        }
         soundSilenced={soundSilenced}
         minimizedToMap={alertMinimized}
         onToggleSilence={onToggleSilence}

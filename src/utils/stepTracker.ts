@@ -2,11 +2,11 @@ import { GpsPoint } from '../types/safestep';
 import { offsetMeters } from './geo';
 
 export const AVERAGE_STEP_METERS = 0.72;
-const MIN_STEP_INTERVAL_MS = 340; // Reject high-frequency hand tremor / table vibration
-const LINEAR_STEP_PEAK_MPS2 = 1.35; // Linear acceleration (without gravity) threshold
-const LINEAR_STEP_VALLEY_MPS2 = 0.55;
-const GRAVITY_STEP_PEAK_MPS2 = 1.45; // Dynamic acceleration around gravity (~9.81 m/s^2)
-const GRAVITY_STEP_VALLEY_MPS2 = 0.45;
+const MIN_STEP_INTERVAL_MS = 320; // Reject high-frequency hand tremor / table vibration
+const LINEAR_STEP_PEAK_MPS2 = 0.92; // Smooth hand-held walking peak (linear acceleration)
+const LINEAR_STEP_VALLEY_MPS2 = 0.35;
+const GRAVITY_STEP_PEAK_MPS2 = 1.02; // Smooth hand-held walking peak around gravity baseline
+const GRAVITY_STEP_VALLEY_MPS2 = 0.32;
 
 export interface StepUpdateEvent {
   stepCount: number;
@@ -62,7 +62,7 @@ export class StepDeadReckoningTracker {
   private headingDeg = 0;
   private hasCompass = false;
   private lastStepAt = 0;
-  private gravityEstimate = 9.81;
+  private gravityEstimate: number | null = null;
   private peakArmed = true;
   private currentPos: GpsPoint | null = null;
   private onStep: (ev: StepUpdateEvent) => void;
@@ -137,7 +137,11 @@ export class StepDeadReckoningTracker {
         return;
       }
       const totalMag = Math.sqrt(accG.x * accG.x + accG.y * accG.y + accG.z * accG.z);
-      this.gravityEstimate = 0.85 * this.gravityEstimate + 0.15 * totalMag;
+      if (this.gravityEstimate === null) {
+        this.gravityEstimate = totalMag;
+        return;
+      }
+      this.gravityEstimate = 0.9 * this.gravityEstimate + 0.1 * totalMag;
       dynamicMag = Math.abs(totalMag - this.gravityEstimate);
     }
 
