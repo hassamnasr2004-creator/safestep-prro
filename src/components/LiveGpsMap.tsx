@@ -25,6 +25,8 @@ import {
   EyeOff,
   Footprints,
   Landmark,
+  Layers,
+  Loader2,
   LocateFixed,
   Map as MapIcon,
   MapPin,
@@ -34,6 +36,7 @@ import {
   Plus,
   RotateCcw,
   Satellite,
+  Search,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -72,7 +75,7 @@ interface LiveGpsMapProps {
   canAddGate?: boolean;
   onAddExitGate?: (lat: number, lng: number) => void;
   onCalibrateNow?: () => void;
-  onRefreshGps?: () => void;
+  onRefreshGps?: (forceLive?: boolean) => Promise<GpsPoint | null> | void;
   onSetManualLocation?: (lat: number, lng: number) => void;
   onUnlockToLiveGps?: () => void;
   isLocationPinned?: boolean;
@@ -88,6 +91,9 @@ interface LiveGpsMapProps {
   motionPermNeeded?: boolean;
   onEnableMotionSensors?: () => void;
   hideBottomStatusOnMobile?: boolean;
+  hasActiveChild?: boolean;
+  onPinModeChange?: (open: boolean) => void;
+  bottomBarOffsetClass?: string;
 }
 
 type MapStyleMode = 'roadmap' | 'hybrid' | 'terrain';
@@ -416,6 +422,9 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
   motionPermNeeded = false,
   onEnableMotionSensors,
   hideBottomStatusOnMobile = false,
+  hasActiveChild = true,
+  onPinModeChange,
+  bottomBarOffsetClass,
 }) => {
   const mapRef = useRef<google.maps.Map | null>(null);
   const [placingGate, setPlacingGate] = useState(false);
@@ -424,11 +433,20 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
     () => !isLocationPinned && Boolean(onSetManualLocation)
   );
   const [navPadOpen, setNavPadOpen] = useState(false);
+  const [layersOpen, setLayersOpen] = useState(false);
   const [navTarget, setNavTarget] = useState<'child' | 'parent'>('child');
   const [autoWalking, setAutoWalking] = useState(false);
   const [mapTypeId, setMapTypeId] = useState<MapStyleMode>('roadmap');
   const [is3DView, setIs3DView] = useState(false);
   const [hideLandmarks, setHideLandmarks] = useState(false);
+  const [isLocatingGps, setIsLocatingGps] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isSearchingPlace, setIsSearchingPlace] = useState(false);
+  const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    onPinModeChange?.(pickingMyLocation);
+  }, [pickingMyLocation, onPinModeChange]);
 
   // If user is in guidance mode ("الرجوع للطفل"), open directional pad focused on Parent walking to Child
   useEffect(() => {
@@ -544,9 +562,99 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
     [pickingMyLocation, onSetManualLocation, placingGate, onAddExitGate]
   );
 
+  const handleSearchPlace = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      const query = searchQuery.trim();
+      if (!query || isSearchingPlace) return;
+      setIsSearchingPlace(true);
+      setSearchFeedback(null);
+
+      const flyToCoords = (lat: number, lng: number) => {
+        const map = mapRef.current;
+        if (map) {
+          map.panTo({ lat, lng });
+          map.setZoom(19);
+        }
+        setSearchFeedback(null);
+      };
+
+      try {
+        // 1. Try Google Maps Geocoder first (built into core Maps JS API)
+        if (typeof google !== 'undefined' && google.maps?.Geocoder) {
+          const geocoder = new google.maps.Geocoder();
+          const result = await new Promise<{ lat: number; lng: number } | null>((resolve) => {
+            geocoder.geocode({ address: query, region: 'EG' }, (results, status) => {
+              if (status === 'OK' && results && results[0]?.geometry?.location) {
+                resolve({
+                  lat: results[0].geometry.location.lat(),
+                  lng: results[0].geometry.location.lng(),
+                });
+              } else {
+                resolve(null);
+              }
+            });
+          });
+          if (result) {
+            flyToCoords(result.lat, result.lng);
+            setIsSearchingPlace(false);
+            return;
+          }
+        }
+
+        // 2. Clean Arabic fallback via Nominatim so search ALWAYS works even if Geocoding API isn't enabled
+        const resp = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=ar&q=${encodeURIComponent(
+            query
+          )}`
+        );
+        if (resp.ok) {
+          const rows = (await resp.json()) as Array<{ lat?: string; lon?: string }>;
+          if (rows[0]?.lat && rows[0]?.lon) {
+            const lat = Number(rows[0].lat);
+            const lng = Number(rows[0].lon);
+            if (Number.isFinite(lat) && Number.isFinite(lng)) {
+              flyToCoords(lat, lng);
+              setIsSearchingPlace(false);
+              return;
+            }
+          }
+        }
+
+        setSearchFeedback('لم يتم العثور على المكان — جرّب اسم الشارع أو الجامعة');
+      } catch {
+        setSearchFeedback('تعذر البحث الآن — يمكنك تحريك الخريطة وتثبيت الدبوس');
+      } finally {
+        setIsSearchingPlace(false);
+      }
+    },
+    [searchQuery, isSearchingPlace]
+  );
+
+  const handleLocateLiveGpsNow = useCallback(
+    async (forceLive = false) => {
+      if (!onRefreshGps) return;
+      setIsLocatingGps(true);
+      try {
+        const res = await onRefreshGps(forceLive);
+        const target = res || parentPos;
+        const map = mapRef.current;
+        if (map && target) {
+          map.panTo({ lat: target.lat, lng: target.lng });
+          map.setZoom(target.accuracy <= 35 ? 19 : 18);
+        }
+      } finally {
+        setIsLocatingGps(false);
+      }
+    },
+    [onRefreshGps, parentPos]
+  );
+
   const handleRecenter = useCallback(() => {
-    onRefreshGps?.();
     const map = mapRef.current;
+    if (!isLocationPinned && onRefreshGps) {
+      void handleLocateLiveGpsNow(false);
+    }
     if (!map) return;
 
     const points: google.maps.LatLngLiteral[] = [];
@@ -556,7 +664,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
     if (points.length >= 2) {
       const bounds = new google.maps.LatLngBounds();
       points.forEach((p) => bounds.extend(p));
-      map.fitBounds(bounds, { top: 140, bottom: 140, left: 72, right: 72 });
+      map.fitBounds(bounds, { top: 140, bottom: 140, left: 64, right: 64 });
 
       const listener = map.addListener('idle', () => {
         const z = map.getZoom();
@@ -569,7 +677,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
       map.panTo(points[0]);
       map.setZoom(19);
     }
-  }, [parentPos, renderedChildren, onRefreshGps]);
+  }, [isLocationPinned, onRefreshGps, handleLocateLiveGpsNow, parentPos, renderedChildren]);
 
   const handleZoomIn = useCallback(() => {
     const map = mapRef.current;
@@ -941,96 +1049,229 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         </div>
       )}
 
-      {/* Clean Floating Map Mode, Landmarks Toggle & 3D Switcher (Left Column in RTL) */}
-      <div className="no-print fixed left-4 top-16 sm:top-20 z-[1100] flex flex-col items-start gap-1.5 sm:gap-2">
+      {/* Strictly Edge-Aligned Compact Side Control Rail (Flush Left on Mobile & Desktop — NEVER middle of screen!) */}
+      <div
+        dir="ltr"
+        className="no-print fixed left-2.5 sm:left-4 top-20 z-[1140] flex flex-col items-start gap-2"
+      >
+        {/* 1. Live GPS / Recenter */}
         <button
           type="button"
           onClick={handleRecenter}
-          title="توسيط الموقع"
-          aria-label="توسيط الموقع"
-          className="ios-glass w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-[#007AFF] hover:bg-white transition-transform active:scale-95"
+          title="توسيط وموقعي الحقيقي"
+          aria-label="توسيط وموقعي الحقيقي"
+          className="ios-glass w-10 h-10 rounded-full flex items-center justify-center text-[#007AFF] hover:bg-white transition-transform active:scale-95"
         >
-          <LocateFixed className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
+          {isLocatingGps ? (
+            <Loader2 className="w-[18px] h-[18px] animate-spin" strokeWidth={2.2} />
+          ) : (
+            <LocateFixed className="w-[18px] h-[18px]" strokeWidth={1.95} />
+          )}
         </button>
 
-        {onCalibrateNow && (
+        {/* 2. Pin Exact Standing Location Toggle (Compact Icon with Green Locked Indicator Dot) */}
+        {onSetManualLocation && (
           <button
             type="button"
-            onClick={handleCalibrateAndCenter}
-            title="تحديث ومطابقة الموقع الحالي"
-            aria-label="تحديث ومطابقة الموقع الحالي"
-            className="ios-glass w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-[#34C759] hover:bg-white transition-transform active:scale-95"
+            onClick={() => {
+              setPlacingGate(false);
+              setLayersOpen(false);
+              setPickingMyLocation((prev) => !prev);
+            }}
+            title={isLocationPinned ? 'الموقع مثبّت • تعديل الدبوس' : 'تثبيت موقعي بالدبوس'}
+            aria-label="تثبيت موقعي بالدبوس"
+            aria-pressed={pickingMyLocation}
+            className={`relative w-10 h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+              pickingMyLocation
+                ? 'bg-[#007AFF] text-white shadow-[0_6px_18px_rgba(0,122,255,0.42)]'
+                : isLocationPinned
+                ? 'ios-glass text-[#007AFF] hover:bg-white'
+                : 'bg-[#007AFF] text-white shadow-[0_6px_18px_rgba(0,122,255,0.36)]'
+            }`}
           >
-            <Crosshair className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
+            <MapPin className="w-[18px] h-[18px]" strokeWidth={2.1} />
+            {isLocationPinned && !pickingMyLocation && (
+              <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#34C759] border-2 border-white" />
+            )}
           </button>
         )}
 
-        {/* Map Type Segmented Pill: Roadmap / Satellite / Terrain */}
-        <div className="ios-glass rounded-full flex flex-col overflow-hidden p-1 gap-0.5">
+        {/* 3. Apple Maps Layers & Options Button (Opens compact side popover cleanly without cluttering phone screen) */}
+        <div className="relative">
           <button
             type="button"
-            onClick={() => setMapTypeId('roadmap')}
-            title="خريطة"
-            aria-label="خريطة"
-            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all ${
-              mapTypeId === 'roadmap'
-                ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.35)]'
-                : 'text-[#1D1D1F] hover:bg-white/70'
+            onClick={() => setLayersOpen((prev) => !prev)}
+            title="طبقات وإعدادات الخريطة"
+            aria-label="طبقات وإعدادات الخريطة"
+            aria-expanded={layersOpen}
+            className={`w-10 h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+              layersOpen || hideLandmarks || is3DView || mapTypeId !== 'roadmap'
+                ? 'bg-[#1D1D1F] text-white shadow-[0_6px_18px_rgba(0,0,0,0.22)]'
+                : 'ios-glass text-[#1D1D1F] hover:bg-white'
             }`}
           >
-            <MapIcon className="w-4 h-4" strokeWidth={1.9} />
+            <Layers className="w-[18px] h-[18px]" strokeWidth={1.95} />
           </button>
-          <button
-            type="button"
-            onClick={() => setMapTypeId('hybrid')}
-            title="قمر صناعي"
-            aria-label="قمر صناعي"
-            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all ${
-              mapTypeId === 'hybrid'
-                ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.35)]'
-                : 'text-[#1D1D1F] hover:bg-white/70'
-            }`}
-          >
-            <Satellite className="w-4 h-4" strokeWidth={1.9} />
-          </button>
-          <button
-            type="button"
-            onClick={() => setMapTypeId('terrain')}
-            title="تضاريس"
-            aria-label="تضاريس"
-            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all ${
-              mapTypeId === 'terrain'
-                ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.35)]'
-                : 'text-[#1D1D1F] hover:bg-white/70'
-            }`}
-          >
-            <Mountain className="w-4 h-4" strokeWidth={1.9} />
-          </button>
+
+          {layersOpen && (
+            <div
+              dir="rtl"
+              className="absolute left-12 top-0 w-52 ios-glass rounded-3xl p-3 shadow-[0_14px_40px_rgba(0,0,0,0.16)] space-y-2.5 z-[1180]"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold text-[#1D1D1F]">خيارات الخريطة</span>
+                <button
+                  type="button"
+                  onClick={() => setLayersOpen(false)}
+                  aria-label="إغلاق"
+                  className="w-6 h-6 rounded-full bg-black/5 text-[#6E6E73] flex items-center justify-center"
+                >
+                  <X className="w-3.5 h-3.5" strokeWidth={2.2} />
+                </button>
+              </div>
+
+              {/* Map Type Segmented Switcher */}
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-black/5">
+                <button
+                  type="button"
+                  onClick={() => setMapTypeId('roadmap')}
+                  className={`py-1.5 rounded-xl text-[10px] font-bold flex flex-col items-center gap-0.5 transition-all ${
+                    mapTypeId === 'roadmap'
+                      ? 'bg-white text-[#007AFF] shadow-sm'
+                      : 'text-[#6E6E73]'
+                  }`}
+                >
+                  <MapIcon className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>خريطة</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMapTypeId('hybrid')}
+                  className={`py-1.5 rounded-xl text-[10px] font-bold flex flex-col items-center gap-0.5 transition-all ${
+                    mapTypeId === 'hybrid'
+                      ? 'bg-white text-[#007AFF] shadow-sm'
+                      : 'text-[#6E6E73]'
+                  }`}
+                >
+                  <Satellite className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>قمر صناعي</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMapTypeId('terrain')}
+                  className={`py-1.5 rounded-xl text-[10px] font-bold flex flex-col items-center gap-0.5 transition-all ${
+                    mapTypeId === 'terrain'
+                      ? 'bg-white text-[#007AFF] shadow-sm'
+                      : 'text-[#6E6E73]'
+                  }`}
+                >
+                  <Mountain className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>تضاريس</span>
+                </button>
+              </div>
+
+              <div className="space-y-1.5 pt-1 border-t border-black/6">
+                <button
+                  type="button"
+                  onClick={() => setHideLandmarks((prev) => !prev)}
+                  className={`w-full px-2.5 py-2 rounded-2xl text-[11px] font-bold flex items-center justify-between transition-colors ${
+                    hideLandmarks
+                      ? 'bg-[#1D1D1F] text-white'
+                      : 'bg-white/75 text-[#1D1D1F] hover:bg-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    {hideLandmarks ? (
+                      <Eye className="w-3.5 h-3.5" strokeWidth={2} />
+                    ) : (
+                      <EyeOff className="w-3.5 h-3.5 text-[#6E6E73]" strokeWidth={2} />
+                    )}
+                    <span>{hideLandmarks ? 'إظهار المعالم' : 'إخفاء المعالم'}</span>
+                  </span>
+                  <Landmark className="w-3.5 h-3.5 opacity-70" strokeWidth={2} />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIs3DView((prev) => !prev)}
+                  className={`w-full px-2.5 py-2 rounded-2xl text-[11px] font-bold flex items-center justify-between transition-colors ${
+                    is3DView
+                      ? 'bg-[#007AFF] text-white'
+                      : 'bg-white/75 text-[#1D1D1F] hover:bg-white'
+                  }`}
+                >
+                  <span>عرض ثلاثي الأبعاد 3D</span>
+                  <Box className="w-3.5 h-3.5" strokeWidth={2} />
+                </button>
+
+                {onCalibrateNow && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLayersOpen(false);
+                      handleCalibrateAndCenter();
+                    }}
+                    className="w-full px-2.5 py-2 rounded-2xl bg-white/75 hover:bg-white text-[#1E8E3E] text-[11px] font-bold flex items-center justify-between"
+                  >
+                    <span>مطابقة الموقع (0 م)</span>
+                    <Crosshair className="w-3.5 h-3.5" strokeWidth={2} />
+                  </button>
+                )}
+
+                {canAddGate && onAddExitGate && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLayersOpen(false);
+                      setPickingMyLocation(false);
+                      setPlacingGate((prev) => !prev);
+                    }}
+                    className={`w-full px-2.5 py-2 rounded-2xl text-[11px] font-bold flex items-center justify-between transition-colors ${
+                      placingGate
+                        ? 'bg-[#FF9500] text-white'
+                        : 'bg-white/75 text-[#1D1D1F] hover:bg-white'
+                    }`}
+                  >
+                    <span>تحديد بوابة خروج</span>
+                    <DoorOpen className="w-3.5 h-3.5 text-[#FF9500]" strokeWidth={2} />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* 3D Tilt Toggle */}
-        <button
-          type="button"
-          onClick={() => setIs3DView((prev) => !prev)}
-          title={is3DView ? 'عرض ثنائي الأبعاد' : 'عرض ثلاثي الأبعاد للمباني'}
-          aria-label="تبديل العرض ثلاثي الأبعاد"
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center text-[11px] font-bold transition-all active:scale-95 ${
-            is3DView
-              ? 'bg-[#1D1D1F] text-white shadow-[0_6px_18px_rgba(0,0,0,0.22)]'
-              : 'ios-glass text-[#1D1D1F] hover:bg-white'
-          }`}
-        >
-          <Box className="w-4 h-4" strokeWidth={2} />
-        </button>
+        {/* 4. Directional Movement Pad Toggle (Move Child or Parent) */}
+        {(onMoveParentDirection || onMoveChildDirection) && (
+          <button
+            type="button"
+            onClick={() => {
+              setPlacingGate(false);
+              setPickingMyLocation(false);
+              setLayersOpen(false);
+              setNavPadOpen((prev) => !prev);
+            }}
+            title="تحريك الطفل أو الأب بالاتجاهات"
+            aria-label="تحريك بالاتجاهات"
+            aria-pressed={navPadOpen}
+            className={`w-10 h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+              navPadOpen || isParentManualMoving
+                ? 'bg-[#007AFF] text-white shadow-[0_6px_18px_rgba(0,122,255,0.38)]'
+                : 'ios-glass text-[#1D1D1F] hover:bg-white'
+            }`}
+          >
+            <Compass className="w-[18px] h-[18px]" strokeWidth={1.95} />
+          </button>
+        )}
 
-        {/* Zoom Controls */}
-        <div className="ios-glass rounded-full flex flex-col overflow-hidden">
+        {/* 5. Zoom Controls (Desktop / Tablet only; phones use native pinch-to-zoom) */}
+        <div className="hidden sm:flex ios-glass rounded-full flex-col overflow-hidden">
           <button
             type="button"
             onClick={handleZoomIn}
             title="تكبير"
             aria-label="تكبير"
-            className="w-10 h-9 sm:w-11 sm:h-10 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
+            className="w-10 h-9 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
           >
             <Plus className="w-4 h-4" strokeWidth={2} />
           </button>
@@ -1040,113 +1281,17 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
             onClick={handleZoomOut}
             title="تصغير"
             aria-label="تصغير"
-            className="w-10 h-9 sm:w-11 sm:h-10 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
+            className="w-10 h-9 flex items-center justify-center text-[#1D1D1F] hover:bg-white/70 transition-colors"
           >
             <Minus className="w-4 h-4" strokeWidth={2} />
           </button>
         </div>
-
-        {(onMoveParentDirection || onMoveChildDirection) && (
-          <button
-            type="button"
-            onClick={() => {
-              setPlacingGate(false);
-              setPickingMyLocation(false);
-              setNavPadOpen((prev) => !prev);
-            }}
-            title="تحريك الطفل أو الأب بالاتجاهات لاختبار التنبيه"
-            aria-label="تحريك بالاتجاهات"
-            aria-pressed={navPadOpen}
-            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
-              navPadOpen || isParentManualMoving
-                ? 'bg-[#007AFF] text-white shadow-[0_6px_18px_rgba(0,122,255,0.38)]'
-                : 'ios-glass text-[#1D1D1F] hover:bg-white'
-            }`}
-          >
-            <Compass className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.9} />
-          </button>
-        )}
-
-        {onSetManualLocation && (
-          <button
-            type="button"
-            onClick={() => {
-              setPlacingGate(false);
-              setPickingMyLocation((prev) => !prev);
-            }}
-            title="تثبيت موقعي الحالي بدبوس على الخريطة"
-            aria-label="تثبيت موقعي بالدبوس"
-            aria-pressed={pickingMyLocation}
-            className={`h-10 px-3 rounded-full flex items-center gap-1.5 text-[11px] font-bold whitespace-nowrap transition-all active:scale-95 ${
-              pickingMyLocation
-                ? 'bg-[#007AFF] text-white shadow-[0_6px_20px_rgba(0,122,255,0.42)]'
-                : isLocationPinned
-                ? 'ios-glass text-[#1D1D1F] hover:bg-white border border-[#34C759]/40'
-                : 'bg-[#007AFF] text-white shadow-[0_6px_20px_rgba(0,122,255,0.38)]'
-            }`}
-          >
-            <MapPin
-              className={`w-3.5 h-3.5 shrink-0 ${
-                !pickingMyLocation && isLocationPinned ? 'text-[#34C759]' : 'text-white'
-              }`}
-              strokeWidth={2.2}
-            />
-            <span>
-              {pickingMyLocation
-                ? 'إلغاء الدبوس'
-                : isLocationPinned
-                ? 'الموقع مثبّت • تعديل'
-                : 'تثبيت موقعي بالدبوس'}
-            </span>
-          </button>
-        )}
-
-        {canAddGate && onAddExitGate && (
-          <button
-            type="button"
-            onClick={() => {
-              setPickingMyLocation(false);
-              setPlacingGate((prev) => !prev);
-            }}
-            title="تحديد بوابة خروج على الخريطة"
-            aria-label="تحديد بوابة خروج"
-            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
-              placingGate
-                ? 'bg-[#FF9500] text-white shadow-[0_6px_18px_rgba(255,149,0,0.35)]'
-                : 'ios-glass text-[#1D1D1F] hover:bg-white'
-            }`}
-          >
-            <DoorOpen className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
-          </button>
-        )}
-
-        {/* Hide / Show Map Landmarks (POIs) Floating Pill Button */}
-        <button
-          type="button"
-          onClick={() => setHideLandmarks((prev) => !prev)}
-          aria-pressed={hideLandmarks}
-          title={hideLandmarks ? 'إظهار معالم الخريطة' : 'إخفاء معالم الخريطة'}
-          aria-label={hideLandmarks ? 'إظهار معالم الخريطة' : 'إخفاء معالم الخريطة'}
-          className={`h-10 px-3 rounded-full flex items-center gap-1.5 text-[11px] font-bold whitespace-nowrap transition-all active:scale-95 ${
-            hideLandmarks
-              ? 'bg-[#1D1D1F] text-white shadow-[0_6px_18px_rgba(0,0,0,0.22)]'
-              : 'ios-glass text-[#1D1D1F] hover:bg-white'
-          }`}
-        >
-          {hideLandmarks ? (
-            <Eye className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
-          ) : (
-            <EyeOff className="w-3.5 h-3.5 shrink-0 text-[#6E6E73]" strokeWidth={2} />
-          )}
-          <Landmark className="w-3.5 h-3.5 shrink-0 hidden sm:block opacity-80" strokeWidth={2} />
-          <span>{hideLandmarks ? 'إظهار المعالم' : 'إخفاء المعالم'}</span>
-        </button>
       </div>
 
-      {/* Subtle Floating Safe-Zone, Live Step Counter & Signal Pill (Bottom-Left above dock) */}
-      {(parentPos || motionPermNeeded) && (
+      {/* Subtle Floating Safe-Zone, Live Step Counter & Signal Pill (Only when an active child exists & Pin Bar is closed) */}
+      {!pickingMyLocation && hasActiveChild && (parentPos || motionPermNeeded) && (
         <div
-          className={`no-print fixed left-4 bottom-24 z-[1100] flex-col items-start gap-2 ${
+          className={`no-print fixed left-3 sm:left-4 bottom-[96px] sm:bottom-[116px] z-[1100] flex-col items-start gap-2 max-w-[calc(100vw-5.5rem)] ${
             hideBottomStatusOnMobile ? 'hidden sm:flex' : 'flex'
           }`}
         >
@@ -1162,7 +1307,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
           )}
 
           {parentPos && (
-            <div className="flex items-center gap-2 ios-glass rounded-full px-3 sm:px-3.5 py-2 text-[11px] font-semibold text-[#1D1D1F]">
+            <div className="flex items-center gap-1.5 sm:gap-2 ios-glass rounded-full px-3 sm:px-3.5 py-2 text-[11px] font-semibold text-[#1D1D1F]">
               <ShieldCheck
                 className={`w-3.5 h-3.5 shrink-0 ${
                   isAlertActive ? 'text-[#FF3B30]' : 'text-[#34C759]'
@@ -1212,7 +1357,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
       {navPadOpen && (onMoveParentDirection || onMoveChildDirection) && (
         <div
           dir="rtl"
-          className="no-print fixed right-4 bottom-40 sm:bottom-24 sm:right-20 z-[1170] ios-glass rounded-[28px] p-3.5 w-60 shadow-[0_14px_40px_rgba(0,0,0,0.14)] space-y-3"
+          className="no-print fixed right-3 bottom-[156px] sm:bottom-[116px] sm:right-20 z-[1170] ios-glass rounded-[28px] p-3.5 w-60 shadow-[0_14px_40px_rgba(0,0,0,0.14)] space-y-3"
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -1442,7 +1587,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         </div>
       )}
 
-      {/* Interactive Center Drop-Pin Crosshair & Confirmation Bar for Pinning Exact Standing Location */}
+      {/* Interactive Center Drop-Pin Crosshair & Compact Bottom Pin + Search Bar */}
       {pickingMyLocation && onSetManualLocation && (
         <>
           {/* Center Drop Pin hovering directly over exact map center */}
@@ -1461,24 +1606,21 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
             </div>
           </div>
 
-          {/* Sleek Apple-style Pin Confirmation Floating Bar */}
+          {/* Compact Bottom Pin & Place Search Card (Zero overlap with dock, FAB, or top icons!) */}
           <div
             dir="rtl"
-            className="no-print fixed top-16 left-1/2 -translate-x-1/2 z-[1190] w-[calc(100vw-2rem)] max-w-md ios-glass rounded-[28px] p-3.5 sm:p-4 shadow-[0_16px_44px_rgba(0,0,0,0.16)] border border-[#007AFF]/20 space-y-2.5"
+            className={`no-print fixed ${
+              bottomBarOffsetClass || 'bottom-[96px] sm:bottom-[116px]'
+            } left-1/2 -translate-x-1/2 z-[1190] w-[calc(100vw-1.5rem)] max-w-md ios-glass rounded-[28px] p-3.5 shadow-[0_16px_44px_rgba(0,0,0,0.18)] border border-[#007AFF]/20 space-y-2.5`}
           >
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-full bg-[#007AFF]/12 text-[#007AFF] flex items-center justify-center shrink-0">
-                  <MapPin className="w-4 h-4" strokeWidth={2.3} />
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-7 h-7 rounded-full bg-[#007AFF]/12 text-[#007AFF] flex items-center justify-center shrink-0">
+                  <MapPin className="w-3.5 h-3.5" strokeWidth={2.3} />
                 </div>
-                <div className="min-w-0">
-                  <p className="text-xs sm:text-sm font-bold text-[#1D1D1F]">
-                    ثبّت مكان وقوفك بالدبوس
-                  </p>
-                  <p className="text-[11px] text-[#6E6E73]">
-                    حرّك الخريطة تحت الدبوس أو اضغط على مكانك مباشرة
-                  </p>
-                </div>
+                <p className="text-xs font-bold text-[#1D1D1F] truncate">
+                  ابحث عن مكانك أو حرّك الدبوس وثبّت
+                </p>
               </div>
               <button
                 type="button"
@@ -1490,25 +1632,58 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               </button>
             </div>
 
+            {/* Instant Arabic Place / Building Search */}
+            <form onSubmit={handleSearchPlace} className="flex items-center gap-1.5">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-3.5 h-3.5 text-[#86868B] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="ابحث عن جامعتك أو منطقتك أو شارعك..."
+                  className="w-full h-9 pr-8 pl-3 rounded-full bg-white/90 border border-black/10 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none focus:border-[#007AFF]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isSearchingPlace || !searchQuery.trim()}
+                className="h-9 px-3.5 rounded-full bg-[#1D1D1F] hover:bg-black text-white text-[11px] font-bold shrink-0 disabled:opacity-45 flex items-center gap-1 transition-transform active:scale-95"
+              >
+                {isSearchingPlace ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <span>بحث</span>
+                )}
+              </button>
+            </form>
+
+            {searchFeedback && (
+              <p className="text-[11px] font-semibold text-[#FF3B30] px-1">{searchFeedback}</p>
+            )}
+
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={handleConfirmCenterPin}
-                className="flex-1 py-2.5 px-4 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-[0_8px_20px_rgba(0,122,255,0.34)] transition-transform active:scale-95"
+                className="flex-1 py-2.5 px-3.5 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-[0_8px_20px_rgba(0,122,255,0.34)] transition-transform active:scale-95"
               >
                 <CheckCircle2 className="w-4 h-4" strokeWidth={2.2} />
                 <span>تثبيت الموقع هنا</span>
               </button>
-              {onUnlockToLiveGps && isLocationPinned && (
+
+              {onRefreshGps && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setPickingMyLocation(false);
-                    onUnlockToLiveGps();
-                  }}
-                  className="py-2.5 px-3.5 rounded-full bg-black/5 hover:bg-black/10 text-[#1D1D1F] text-[11px] font-bold whitespace-nowrap transition-transform active:scale-95"
+                  onClick={() => void handleLocateLiveGpsNow(true)}
+                  disabled={isLocatingGps}
+                  className="py-2.5 px-3 rounded-full bg-white hover:bg-[#F2F2F7] border border-black/10 text-[#007AFF] text-[11px] font-bold whitespace-nowrap flex items-center gap-1 transition-transform active:scale-95 disabled:opacity-60"
                 >
-                  GPS تلقائي
+                  {isLocatingGps ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <LocateFixed className="w-3.5 h-3.5" strokeWidth={2.2} />
+                  )}
+                  <span>موقعي GPS</span>
                 </button>
               )}
             </div>

@@ -24,7 +24,7 @@ interface ParentLockedViewProps {
   onArrivedAtChild: () => void;
   onExpandAlert: () => void;
   onCalibrateNow: () => void;
-  onRefreshGps?: () => void;
+  onRefreshGps?: (forceLive?: boolean) => Promise<GpsPoint | null> | void;
   onSetManualLocation?: (lat: number, lng: number) => void;
   onUnlockToLiveGps?: () => void;
   isLocationPinned?: boolean;
@@ -73,6 +73,7 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   onEnableMotionSensors,
 }) => {
   const [showPin, setShowPin] = useState(false);
+  const [pinModeOpen, setPinModeOpen] = useState(false);
 
   const childName = session?.childName || `سوار ${bandId}`;
   const safeRadius = session?.safeRadiusMeters ?? 6;
@@ -125,10 +126,13 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         motionPermNeeded={motionPermNeeded}
         onEnableMotionSensors={onEnableMotionSensors}
         hideBottomStatusOnMobile={true}
+        onPinModeChange={setPinModeOpen}
+        bottomBarOffsetClass="bottom-5"
       />
 
       {/* Locked Parent Bottom Floating Card */}
-      <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[1150] w-[calc(100vw-2rem)] max-w-md ios-glass rounded-[28px] p-4 sm:p-5 space-y-3.5">
+      {!pinModeOpen && (
+      <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[1150] w-[calc(100vw-1.5rem)] max-w-md ios-glass rounded-[28px] p-4 sm:p-5 space-y-3.5">
         {session?.status === 'returned' ? (
           <div className="flex items-center justify-center gap-2 py-2 text-sm font-bold text-[#34C759]">
             <ShieldCheck className="w-5 h-5" strokeWidth={2} />
@@ -208,6 +212,7 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
           </>
         )}
       </div>
+      )}
 
       <RedAlertOverlay
         alertKind={activeAlert}

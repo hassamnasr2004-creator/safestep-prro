@@ -199,8 +199,9 @@ export default function App() {
     }, durationMs);
   }, []);
 
-  // Clean floating settings popover on map
+  // Clean floating settings popover & map pin-sheet coordination
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mapPinModeOpen, setMapPinModeOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
 
@@ -572,8 +573,8 @@ export default function App() {
     };
   }, [route.mode]);
 
-  // Auto-enable ultra-high-precision GNSS immediately on mount:
-  // 2D accuracy-weighted Kalman filter + multipath spike rejection + stationary drift lock
+  // Auto-enable single clean high-precision GNSS watcher immediately on mount:
+  // No competing dual-watchers and no freezing on coarse initial fixes!
   useEffect(() => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       setGpsError('جهازك لا يدعم تحديد الموقع GPS');
@@ -585,13 +586,14 @@ export default function App() {
     const handleGpsFix = (position: GeolocationPosition) => {
       if (!active) return;
       const now = Date.now();
+      const rawAcc = Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : 999;
       const rawPt: GpsPoint = {
         lat: position.coords.latitude,
         lng: position.coords.longitude,
-        accuracy: Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : 999,
+        accuracy: rawAcc,
         speed: position.coords.speed,
         ts: now,
-        isCoarse: position.coords.accuracy > 35,
+        isCoarse: rawAcc > 35,
       };
 
       // HARD PIN LOCK: Once the user pins their exact standing spot on the map,
@@ -601,35 +603,29 @@ export default function App() {
       }
 
       const current = myGpsPosRef.current;
-      const recentlyStepped = localMovedRef.current && now - lastStepAtRef.current < 5000;
+      const recentlyStepped = localMovedRef.current && now - lastStepAtRef.current < 4500;
       const hasOutdoorWalkingGps =
-        rawPt.accuracy <= 10 &&
+        rawAcc <= 12 &&
         typeof rawPt.speed === 'number' &&
         Number.isFinite(rawPt.speed) &&
         rawPt.speed >= 0.9;
 
-      // While actively walking indoors via Step Tracker, do NOT let noisy indoor GPS (>10m) yank position back!
+      // While actively walking indoors via Step Tracker, do NOT let noisy indoor GPS (>12m) yank position back
       if (recentlyStepped && !hasOutdoorWalkingGps) {
         return;
       }
 
-      // Stationary indoor GPS drift rejection:
-      // Once locked at <=25m accuracy while standing completely still (0 steps, speed < 0.8 m/s),
-      // only accept strictly sharper accuracy improvements so indoor multipath never drags your pin 12m away!
-      if (
-        current &&
-        !localMovedRef.current &&
-        !hasOutdoorWalkingGps &&
-        current.accuracy <= 25 &&
-        rawPt.accuracy >= current.accuracy * 0.78
-      ) {
-        const jumpMeters = haversineMeters(current, rawPt);
-        if (jumpMeters > 2.0) {
-          return;
-        }
-      }
+      // If incoming fix is significantly sharper than our current fix (e.g. cell/Wi-Fi -> real GNSS satellites),
+      // seed immediately so the map snaps right to the user's true location without lag!
+      const dramaticallySharper =
+        !current ||
+        (current.accuracy > 25 && rawAcc <= 20) ||
+        rawAcc < current.accuracy * 0.55;
 
-      const filtered = myGpsFilterRef.current.update(rawPt);
+      const filtered = dramaticallySharper
+        ? myGpsFilterRef.current.seed(rawPt)
+        : myGpsFilterRef.current.update(rawPt);
+
       const nextFix: GpsPoint = {
         ...filtered,
         steps: localMovedRef.current ? stepTrackerRef.current?.getStepCount() || 0 : 0,
@@ -639,34 +635,27 @@ export default function App() {
       setGpsError(null);
     };
 
-    // Startup multi-sample precision burst (wakes GNSS hardware & fuses sharpest samples)
-    acquireUltraPreciseFix({
-      maxDurationMs: 3200,
-      targetSamples: 4,
-      idealAccuracyMeters: 5,
-    }).then((bestFix) => {
-      if (!active || !bestFix || manualLocationLockedRef.current || localMovedRef.current) return;
-      const seeded = myGpsFilterRef.current.seed(bestFix);
-      setMyGpsPos({ ...seeded, steps: 0, moved: false });
-      setGpsError(null);
+    const handleGpsErr = (err: GeolocationPositionError) => {
+      if (!active) return;
+      if (err.code === err.PERMISSION_DENIED) {
+        setGpsError('يرجى السماح بالوصول للموقع من إعدادات المتصفح');
+      } else {
+        setGpsError((prev) => prev || 'جارٍ التقاط إشارة GPS عالية الدقة...');
+      }
+    };
+
+    // Immediate one-shot wake-up fix + single continuous hardware GNSS stream
+    navigator.geolocation.getCurrentPosition(handleGpsFix, handleGpsErr, {
+      enableHighAccuracy: true,
+      maximumAge: 0,
+      timeout: 12000,
     });
 
-    const watchId = navigator.geolocation.watchPosition(
-      handleGpsFix,
-      (err) => {
-        if (!active) return;
-        if (err.code === err.PERMISSION_DENIED) {
-          setGpsError('يرجى السماح بالوصول للموقع');
-        } else {
-          setGpsError((prev) => prev || 'جارٍ التقاط إشارة GPS عالية الدقة');
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 0,
-        timeout: 20000,
-      }
-    );
+    const watchId = navigator.geolocation.watchPosition(handleGpsFix, handleGpsErr, {
+      enableHighAccuracy: true,
+      maximumAge: 0,
+      timeout: 20000,
+    });
 
     return () => {
       active = false;
@@ -1672,52 +1661,65 @@ export default function App() {
     showToast('info', 'تم حذف جميع الأطفال من الخريطة');
   }, [sessions, showToast]);
 
-  // Refresh GPS (respects user-pinned location if locked; otherwise runs ultra-precise GNSS burst)
-  const handleRefreshGps = useCallback(() => {
-    if (manualLocationLockedRef.current) {
-      return;
-    }
-    localMovedRef.current = false;
-    setStepCount(0);
-    setParentNavPos(null);
-    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+  // Direct user-gesture high-precision GPS acquisition (returns sharpest satellite fix to fly map straight there!)
+  const handleRefreshGps = useCallback(
+    async (forceLive = false): Promise<GpsPoint | null> => {
+      if (manualLocationLockedRef.current && !forceLive) {
+        return myGpsPosRef.current;
+      }
+      if (typeof navigator === 'undefined' || !navigator.geolocation) {
+        showToast('error', 'جهازك لا يدعم GPS — استخدم البحث أو الدبوس لتثبيت موقعك');
+        return null;
+      }
 
-    acquireUltraPreciseFix({
-      maxDurationMs: 2800,
-      targetSamples: 4,
-      idealAccuracyMeters: 5,
-    }).then((bestFix) => {
-      if (!bestFix || manualLocationLockedRef.current) return;
-      const seeded: GpsPoint = { ...myGpsFilterRef.current.seed(bestFix), steps: 0, moved: false };
+      if (forceLive) {
+        savePinnedLocation(null);
+        manualLocationLockedRef.current = false;
+        setIsLocationPinned(false);
+      }
+
+      localMovedRef.current = false;
+      setStepCount(0);
+      setParentNavPos(null);
+
+      const bestFix = await acquireUltraPreciseFix({
+        maxDurationMs: 4200,
+        targetSamples: 4,
+        idealAccuracyMeters: 6,
+      });
+
+      if (!bestFix) {
+        showToast('info', 'تعذر التقاط إشارة GPS — ابحث عن مكانك أو حرّك الدبوس للتثبيت');
+        return null;
+      }
+
+      const seeded: GpsPoint = {
+        ...myGpsFilterRef.current.seed(bestFix),
+        steps: 0,
+        moved: false,
+      };
       setMyGpsPos(seeded);
       stepTrackerRef.current?.syncAnchor(seeded, true);
       setGpsError(null);
-    });
-  }, []);
 
-  // Explicitly unlock pinned location and return to live hardware GPS
+      if (seeded.accuracy <= 18) {
+        showToast('success', `تم التقاط موقعك بدقة ${Math.max(2, Math.round(seeded.accuracy))} متر`);
+      } else {
+        showToast(
+          'info',
+          `دقة GPS داخل المبنى ${Math.round(seeded.accuracy)} م`,
+          'حرّك الدبوس لمكانك بالضبط واضغط تثبيت الموقع هنا'
+        );
+      }
+      return seeded;
+    },
+    [showToast]
+  );
+
+  // Explicitly unlock pinned location and capture live hardware GPS
   const handleUnlockToLiveGps = useCallback(() => {
-    savePinnedLocation(null);
-    manualLocationLockedRef.current = false;
-    setIsLocationPinned(false);
-    localMovedRef.current = false;
-    setStepCount(0);
-    setParentNavPos(null);
-
-    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
-    acquireUltraPreciseFix({
-      maxDurationMs: 2800,
-      targetSamples: 4,
-      idealAccuracyMeters: 5,
-    }).then((bestFix) => {
-      if (!bestFix || manualLocationLockedRef.current) return;
-      const seeded: GpsPoint = { ...myGpsFilterRef.current.seed(bestFix), steps: 0, moved: false };
-      setMyGpsPos(seeded);
-      stepTrackerRef.current?.syncAnchor(seeded, true);
-      setGpsError(null);
-      showToast('info', 'تم الانتقال لتحديد الموقع التلقائي عبر GPS');
-    });
-  }, [showToast]);
+    void handleRefreshGps(true);
+  }, [handleRefreshGps]);
 
   // Pin & permanently lock exact standing location on the map (persisted in localStorage, immune to Wi-Fi GPS drift!)
   const handleSetManualLocation = useCallback(
@@ -2087,6 +2089,8 @@ export default function App() {
             stepCount={stepCount}
             motionPermNeeded={motionPermNeeded}
             onEnableMotionSensors={handleEnableMotionSensors}
+            hasActiveChild={Boolean(trackedSession)}
+            onPinModeChange={setMapPinModeOpen}
           />
 
           {/* Top-Right Floating Active Child Selector (with quick delete ×) & Unified Safe Distance Control */}
@@ -2241,19 +2245,21 @@ export default function App() {
               )}
             </div>
           ) : (
-            <div className="no-print fixed bottom-28 left-1/2 -translate-x-1/2 z-[1150] ios-glass rounded-full pl-3 pr-5 py-2.5 flex items-center gap-4 max-w-[calc(100vw-2rem)]">
-              <span className="text-xs sm:text-sm font-semibold text-[#1D1D1F] whitespace-nowrap">
-                {gpsError || 'لا يوجد سوار نشط حالياً'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveTab('issue')}
-                className="px-4 py-2 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-transform active:scale-95"
-              >
-                <PlusCircle className="w-3.5 h-3.5" strokeWidth={2} />
-                <span>إصدار سوار</span>
-              </button>
-            </div>
+            !mapPinModeOpen && (
+              <div className="no-print fixed bottom-[96px] sm:bottom-[116px] left-1/2 -translate-x-1/2 z-[1150] ios-glass rounded-full pl-2.5 pr-4 py-2 flex items-center justify-between gap-3 w-[calc(100vw-1.5rem)] max-w-sm shadow-[0_10px_28px_rgba(0,0,0,0.08)]">
+                <span className="text-xs sm:text-[13px] font-semibold text-[#1D1D1F] truncate">
+                  {gpsError || 'لا يوجد سوار نشط حالياً'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('issue')}
+                  className="px-3.5 py-2 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-transform active:scale-95"
+                >
+                  <PlusCircle className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>إصدار سوار</span>
+                </button>
+              </div>
+            )
           )}
         </div>
       )}
@@ -2284,16 +2290,20 @@ export default function App() {
         <ReturnBandView sessions={sessions} onVerifyReturn={handleVerifyReturn} />
       )}
 
-      {/* Always-Fixed Floating "+" Icon Button across Track / Print / Return tabs */}
-      {activeTab !== 'issue' && (
+      {/* Always-Fixed Floating "+" Icon Button across Track / Print / Return tabs (cleanly spaced with zero overlap) */}
+      {activeTab !== 'issue' && !(activeTab === 'track' && mapPinModeOpen) && (
         <button
           type="button"
           onClick={() => setActiveTab('issue')}
           title="إضافة طفل آخر"
           aria-label="إضافة طفل آخر"
-          className="no-print fixed bottom-24 right-5 z-[1160] w-14 h-14 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white shadow-[0_12px_30px_rgba(0,122,255,0.42)] flex items-center justify-center transition-transform hover:scale-105 active:scale-95"
+          className={`no-print fixed right-3 sm:right-6 z-[1160] w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white shadow-[0_12px_30px_rgba(0,122,255,0.42)] flex items-center justify-center transition-all hover:scale-105 active:scale-95 ${
+            activeTab === 'track' && !trackedSession
+              ? 'bottom-[156px] sm:bottom-6'
+              : 'bottom-[96px] sm:bottom-6'
+          }`}
         >
-          <Plus className="w-7 h-7" strokeWidth={2.4} />
+          <Plus className="w-6 h-6 sm:w-7 sm:h-7" strokeWidth={2.4} />
         </button>
       )}
 
