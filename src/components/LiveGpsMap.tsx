@@ -79,6 +79,10 @@ interface LiveGpsMapProps {
   onResetParentMovement?: () => void;
   isParentManualMoving?: boolean;
   onArrivedAtChild?: () => void;
+  stepCount?: number;
+  motionPermNeeded?: boolean;
+  onEnableMotionSensors?: () => void;
+  hideBottomStatusOnMobile?: boolean;
 }
 
 type MapStyleMode = 'roadmap' | 'hybrid' | 'terrain';
@@ -398,6 +402,10 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
   onResetParentMovement,
   isParentManualMoving = false,
   onArrivedAtChild,
+  stepCount = 0,
+  motionPermNeeded = false,
+  onEnableMotionSensors,
+  hideBottomStatusOnMobile = false,
 }) => {
   const mapRef = useRef<google.maps.Map | null>(null);
   const [placingGate, setPlacingGate] = useState(false);
@@ -1067,32 +1075,68 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         </button>
       </div>
 
-      {/* Subtle Floating Safe-Zone & Signal Pill (Bottom-Left above dock so it never collides with fixed + button on right) */}
-      {parentPos && (
-        <div className="no-print fixed left-4 bottom-24 z-[1100] hidden sm:flex items-center gap-2 ios-glass rounded-full px-3.5 py-2 text-[11px] font-semibold text-[#1D1D1F]">
-          <ShieldCheck
-            className={`w-3.5 h-3.5 ${isAlertActive ? 'text-[#FF3B30]' : 'text-[#34C759]'}`}
-            strokeWidth={2.2}
-          />
-          <span className="tabular-nums">النطاق الآمن {safeRadiusMeters} م</span>
-          <span className="w-1 h-1 rounded-full bg-[#C7C7CC]" />
-          <span
-            className={`tabular-nums ${
-              parentPos.accuracy <= 12
-                ? 'text-[#1E8E3E]'
-                : isHighAccuracy(parentPos)
-                ? 'text-[#007AFF]'
-                : 'text-[#FF9500]'
-            }`}
-          >
-            {parentPos.accuracy <= 12
-              ? `دقة فائقة ${Math.max(1, Math.round(parentPos.accuracy))} م`
-              : isHighAccuracy(parentPos)
-              ? `دقة عالية ${Math.round(parentPos.accuracy)} م`
-              : parentPos.accuracy <= 45
-              ? `دقة متوسطة ${Math.round(parentPos.accuracy)} م`
-              : `موقع تقريبي Wi-Fi (${Math.round(parentPos.accuracy)} م)`}
-          </span>
+      {/* Subtle Floating Safe-Zone, Live Step Counter & Signal Pill (Bottom-Left above dock) */}
+      {(parentPos || motionPermNeeded) && (
+        <div
+          className={`no-print fixed left-4 bottom-24 z-[1100] flex-col items-start gap-2 ${
+            hideBottomStatusOnMobile ? 'hidden sm:flex' : 'flex'
+          }`}
+        >
+          {motionPermNeeded && onEnableMotionSensors && (
+            <button
+              type="button"
+              onClick={onEnableMotionSensors}
+              className="px-3.5 py-2 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-[11px] font-bold flex items-center gap-1.5 shadow-[0_8px_20px_rgba(0,122,255,0.35)] transition-transform active:scale-95"
+            >
+              <Footprints className="w-3.5 h-3.5" strokeWidth={2.2} />
+              <span>تفعيل حساس الخطوات</span>
+            </button>
+          )}
+
+          {parentPos && (
+            <div className="flex items-center gap-2 ios-glass rounded-full px-3 sm:px-3.5 py-2 text-[11px] font-semibold text-[#1D1D1F]">
+              <ShieldCheck
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isAlertActive ? 'text-[#FF3B30]' : 'text-[#34C759]'
+                }`}
+                strokeWidth={2.2}
+              />
+              <span className="tabular-nums whitespace-nowrap">النطاق {safeRadiusMeters} م</span>
+              <span className="w-1 h-1 rounded-full bg-[#C7C7CC]" />
+              <span className="inline-flex items-center gap-1 text-[#007AFF] font-bold tabular-nums whitespace-nowrap">
+                <Footprints className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
+                <span>
+                  {stepCount === 0
+                    ? '0 خطوة'
+                    : stepCount === 1
+                    ? 'خطوة واحدة'
+                    : stepCount === 2
+                    ? 'خطوتان'
+                    : stepCount <= 10
+                    ? `${stepCount} خطوات`
+                    : `${stepCount} خطوة`}
+                </span>
+              </span>
+              <span className="hidden sm:inline-block w-1 h-1 rounded-full bg-[#C7C7CC]" />
+              <span
+                className={`hidden sm:inline tabular-nums ${
+                  parentPos.accuracy <= 12
+                    ? 'text-[#1E8E3E]'
+                    : isHighAccuracy(parentPos)
+                    ? 'text-[#007AFF]'
+                    : 'text-[#FF9500]'
+                }`}
+              >
+                {parentPos.accuracy <= 12
+                  ? `دقة فائقة ${Math.max(1, Math.round(parentPos.accuracy))} م`
+                  : isHighAccuracy(parentPos)
+                  ? `دقة عالية ${Math.round(parentPos.accuracy)} م`
+                  : parentPos.accuracy <= 45
+                  ? `دقة متوسطة ${Math.round(parentPos.accuracy)} م`
+                  : `موقع تقريبي Wi-Fi (${Math.round(parentPos.accuracy)} م)`}
+              </span>
+            </div>
+          )}
         </div>
       )}
 

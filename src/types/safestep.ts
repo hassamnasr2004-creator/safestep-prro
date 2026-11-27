@@ -18,6 +18,8 @@ export interface GpsPoint {
   speed?: number | null;
   ts: number;
   isCoarse?: boolean;
+  steps?: number;
+  moved?: boolean;
 }
 
 export interface CalibrationState {

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, Footprints, KeyRound, ShieldCheck } from 'lucide-react';
 import { ActiveAlertKind, BandSession, GpsPoint } from '../types/safestep';
 import { MqttConnectionStatus } from '../utils/mqttSync';
 import { formatDistanceArabic } from '../utils/geo';
@@ -30,6 +30,9 @@ interface ParentLockedViewProps {
   onStepTowardChild?: () => void;
   onResetParentMovement?: () => void;
   isParentManualMoving?: boolean;
+  stepCount?: number;
+  motionPermNeeded?: boolean;
+  onEnableMotionSensors?: () => void;
 }
 
 export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
@@ -55,11 +58,24 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   onStepTowardChild,
   onResetParentMovement,
   isParentManualMoving,
+  stepCount = 0,
+  motionPermNeeded = false,
+  onEnableMotionSensors,
 }) => {
   const [showPin, setShowPin] = useState(false);
 
   const childName = session?.childName || `سوار ${bandId}`;
   const safeRadius = session?.safeRadiusMeters ?? 6;
+  const stepLabel =
+    stepCount === 0
+      ? '0 خطوة'
+      : stepCount === 1
+      ? 'خطوة واحدة'
+      : stepCount === 2
+      ? 'خطوتان'
+      : stepCount <= 10
+      ? `${stepCount} خطوات`
+      : `${stepCount} خطوة`;
 
   return (
     <div className="relative w-full h-[100dvh] overflow-hidden bg-[#F5F5F7]">
@@ -90,6 +106,10 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         onResetParentMovement={onResetParentMovement}
         isParentManualMoving={isParentManualMoving}
         onArrivedAtChild={onArrivedAtChild}
+        stepCount={stepCount}
+        motionPermNeeded={motionPermNeeded}
+        onEnableMotionSensors={onEnableMotionSensors}
+        hideBottomStatusOnMobile={true}
       />
 
       {/* Locked Parent Bottom Floating Card */}
@@ -113,16 +133,33 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
                 </p>
               </div>
 
-              <div
-                className={`px-3.5 py-1.5 rounded-full text-xs font-bold tabular-nums shrink-0 ${
-                  activeAlert
-                    ? 'bg-[#FF3B30] text-white'
-                    : 'bg-[#34C759]/14 text-[#1E8E3E]'
-                }`}
-              >
-                {distanceMeters !== null ? formatDistanceArabic(distanceMeters) : '—'}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="px-2.5 py-1.5 rounded-full bg-[#007AFF]/10 text-[#007AFF] text-[11px] font-bold tabular-nums flex items-center gap-1">
+                  <Footprints className="w-3.5 h-3.5" strokeWidth={2.1} />
+                  <span>{stepLabel}</span>
+                </div>
+                <div
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-bold tabular-nums ${
+                    activeAlert
+                      ? 'bg-[#FF3B30] text-white'
+                      : 'bg-[#34C759]/14 text-[#1E8E3E]'
+                  }`}
+                >
+                  {distanceMeters !== null ? formatDistanceArabic(distanceMeters) : '—'}
+                </div>
               </div>
             </div>
+
+            {motionPermNeeded && onEnableMotionSensors && (
+              <button
+                type="button"
+                onClick={onEnableMotionSensors}
+                className="w-full py-2.5 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-[0_6px_16px_rgba(0,122,255,0.3)] transition-transform active:scale-95"
+              >
+                <Footprints className="w-4 h-4" strokeWidth={2.2} />
+                <span>تفعيل حساس الخطوات اللحظي</span>
+              </button>
+            )}
 
             {session?.returnPin && (
               <div className="pt-3 border-t border-[#E5E5EA]/80 flex items-center justify-between gap-3">
