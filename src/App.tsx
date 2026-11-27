@@ -59,6 +59,7 @@ import { ReturnBandView } from './views/ReturnBandView';
 import { WristbandUnitView } from './views/WristbandUnitView';
 
 const STORAGE_SESSIONS_KEY = 'safestep_ios_sessions_v2';
+const STORAGE_PINNED_LOC_KEY = 'safestep_pinned_location_v1';
 
 function isFakeFallbackPoint(pt: GpsPoint | null | undefined): boolean {
   if (!pt) return false;
@@ -68,6 +69,42 @@ function isFakeFallbackPoint(pt: GpsPoint | null | undefined): boolean {
     pt.accuracy >= 999 ||
     (Math.abs(pt.lat - 30.0292) < 0.0001 && Math.abs(pt.lng - 31.4085) < 0.0001 && pt.accuracy > 500)
   );
+}
+
+function loadPinnedLocation(): GpsPoint | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_PINNED_LOC_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as GpsPoint;
+    if (!parsed || !Number.isFinite(parsed.lat) || !Number.isFinite(parsed.lng)) return null;
+    return {
+      lat: parsed.lat,
+      lng: parsed.lng,
+      accuracy: 2,
+      speed: 0,
+      ts: Date.now(),
+      isCoarse: false,
+      steps: 0,
+      moved: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePinnedLocation(pt: GpsPoint | null): void {
+  try {
+    if (!pt) {
+      localStorage.removeItem(STORAGE_PINNED_LOC_KEY);
+    } else {
+      localStorage.setItem(
+        STORAGE_PINNED_LOC_KEY,
+        JSON.stringify({ lat: pt.lat, lng: pt.lng, accuracy: 2, ts: Date.now() })
+      );
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function loadSessions(): BandSession[] {
@@ -89,6 +126,7 @@ function loadSessions(): BandSession[] {
 
 export default function App() {
   const route = useMemo(() => parseRouteMode(), []);
+  const initialPinned = useMemo(() => loadPinnedLocation(), []);
   const [activeTab, setActiveTab] = useState<DockTab>('track');
   const [sessions, setSessions] = useState<BandSession[]>(loadSessions);
   const [selectedBandId, setSelectedBandId] = useState<string>(
@@ -100,8 +138,9 @@ export default function App() {
       DEFAULT_SAFE_RADIUS_METERS
   );
 
-  // Real GPS state (2D Kalman filtered) + Real-time Step Dead Reckoning + Parent Directional Movement
-  const [myGpsPos, setMyGpsPos] = useState<GpsPoint | null>(null);
+  // Real GPS state (2D Kalman filtered) + Persisted User Pin + Step Dead Reckoning + Directional Movement
+  const [myGpsPos, setMyGpsPos] = useState<GpsPoint | null>(initialPinned);
+  const [isLocationPinned, setIsLocationPinned] = useState<boolean>(Boolean(initialPinned));
   const [parentNavPos, setParentNavPos] = useState<GpsPoint | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [verifiedGpsBreach, setVerifiedGpsBreach] = useState(false);
@@ -115,7 +154,7 @@ export default function App() {
   const syncRef = useRef<SafeStepRealtimeSync | null>(null);
   const externalHighAccWristbandRef = useRef<Record<string, number>>({});
   const externalParentLastSeenRef = useRef<Record<string, number>>({});
-  const manualLocationLockedRef = useRef(false);
+  const manualLocationLockedRef = useRef(Boolean(initialPinned));
   const autoCalibratedBandsRef = useRef<Set<string>>(new Set());
   const myGpsFilterRef = useRef<GpsKalmanFilter>(new GpsKalmanFilter());
   const childFiltersRef = useRef<Record<string, GpsKalmanFilter>>({});
@@ -555,16 +594,9 @@ export default function App() {
         isCoarse: position.coords.accuracy > 35,
       };
 
-      // If user manually pinned their exact spot on a desktop/laptop with coarse Wi-Fi,
-      // don't let coarse Wi-Fi drag it back; allow true hardware GNSS (<=15m) to take over automatically
-      if (manualLocationLockedRef.current && rawPt.accuracy > 15) {
-        return;
-      }
-      if (manualLocationLockedRef.current && rawPt.accuracy <= 15) {
-        manualLocationLockedRef.current = false;
-        const seeded = myGpsFilterRef.current.seed(rawPt);
-        setMyGpsPos(seeded);
-        setGpsError(null);
+      // HARD PIN LOCK: Once the user pins their exact standing spot on the map,
+      // NEVER let noisy background GPS or Wi-Fi overwrite their pinned location!
+      if (manualLocationLockedRef.current) {
         return;
       }
 
@@ -692,7 +724,10 @@ export default function App() {
           return { ...s, childPos: myGpsPos };
         }
 
-        // Single-device Booth mode (no external parent/wristband connected): keep all children unified at current spot
+        // Never overwrite a child that has been explicitly dragged or moved away
+        if (s.childPos?.moved) return s;
+
+        // Single-device Booth mode (no external parent/wristband connected): keep all stationary children unified at current spot
         sync?.publishChildPos(s.bandId, myGpsPos);
         return { ...s, childPos: myGpsPos };
       })
@@ -847,8 +882,9 @@ export default function App() {
       const hasExternalBand =
         Date.now() - (externalHighAccWristbandRef.current[trackedSession.bandId] || 0) < 15000;
       const hasExternalParent = Boolean(externalParentLastSeenRef.current[trackedSession.bandId]);
-      // Only return raw Booth GPS directly when NO external device is paired AND no directional/step movement is active
-      if (!hasExternalBand && !hasExternalParent && !parentNavPos && myGpsPos) {
+      const childExplicitlyMoved = Boolean(trackedSession.childPos?.moved);
+      // Only return raw Booth spot directly when child has NOT moved and NO external device is paired
+      if (!childExplicitlyMoved && !hasExternalBand && !hasExternalParent && !parentNavPos && myGpsPos) {
         return myGpsPos;
       }
     }
@@ -989,7 +1025,9 @@ export default function App() {
       const hasExternalParent = Boolean(
         sess.parentPos && externalParentLastSeenRef.current[sess.bandId]
       );
-      const useUnifiedBoothSpot = !hasExternalBand && !hasExternalParent && !parentNavPos && myGpsPos;
+      const childExplicitlyMoved = Boolean(sess.childPos?.moved);
+      const useUnifiedBoothSpot =
+        !childExplicitlyMoved && !hasExternalBand && !hasExternalParent && !parentNavPos && myGpsPos;
       const rawChild = useUnifiedBoothSpot ? myGpsPos : sess.childPos || myGpsPos;
       if (!rawChild) return [];
 
@@ -1254,26 +1292,32 @@ export default function App() {
       }
 
       const rawChild = trackedSession.childPos || (route.mode === 'booth' ? myGpsPos : null);
+      const hasExternalBand =
+        now - (externalHighAccWristbandRef.current[bandId] || 0) < 15000;
       const childIsCoarseOrMissing = !rawChild || isCoarseFix(rawChild);
+      const snapChildDirectlyToParent = route.mode === 'booth' && !hasExternalBand;
 
-      // ALWAYS compute exact lat/lng bias between current parentPoint and rawChild so that
-      // subsequent GPS packets from either device remain locked at 0m instead of snapping back!
-      const latBias = rawChild ? parentPoint.lat - rawChild.lat : 0;
-      const lngBias = rawChild ? parentPoint.lng - rawChild.lng : 0;
+      // When no external wristband is attached, snap child cleanly right back to the pinned parent spot (0 bias).
+      // When an external wristband IS attached, store exact lat/lng bias so future packets stay at 0m.
+      const latBias = snapChildDirectlyToParent ? 0 : rawChild ? parentPoint.lat - rawChild.lat : 0;
+      const lngBias = snapChildDirectlyToParent ? 0 : rawChild ? parentPoint.lng - rawChild.lng : 0;
+
+      const cleanParentPoint: GpsPoint = { ...parentPoint, ts: now, steps: 0, moved: false };
+      const cleanChildPoint: GpsPoint = snapChildDirectlyToParent
+        ? cleanParentPoint
+        : rawChild
+        ? { ...rawChild, ts: now, steps: 0, moved: false }
+        : cleanParentPoint;
 
       const calibration: CalibrationState = {
         latBias,
         lngBias,
-        anchoredPoint: childIsCoarseOrMissing ? { ...parentPoint, ts: now } : null,
+        anchoredPoint:
+          snapChildDirectlyToParent || childIsCoarseOrMissing ? cleanParentPoint : null,
         calibratedAt: now,
         safeConfirmedAt: reason === 'reunion' ? now : trackedSession.calibration?.safeConfirmedAt,
         version: (trackedSession.calibration?.version || 0) + 1,
       };
-
-      const cleanParentPoint: GpsPoint = { ...parentPoint, ts: now, steps: 0, moved: false };
-      const cleanChildPoint: GpsPoint = rawChild
-        ? { ...rawChild, ts: now, steps: 0, moved: false }
-        : cleanParentPoint;
 
       const updatedSession: BandSession = {
         ...trackedSession,
@@ -1315,7 +1359,7 @@ export default function App() {
       syncRef.current?.publishCalibration(bandId, calibration);
       syncRef.current?.publishTamper(bandId, false);
       syncRef.current?.publishMeta(updatedSession);
-      if (!rawChild) {
+      if (snapChildDirectlyToParent || !rawChild) {
         syncRef.current?.publishChildPos(bandId, cleanParentPoint);
       }
       if (route.mode === 'parent') {
@@ -1462,17 +1506,95 @@ export default function App() {
     handleMoveParentDirection,
   ]);
 
+  // Move a specific Child directly to exact coordinates on the map (via Dragging Pin or Directional Arrows)
+  const handleMoveChildToLocation = useCallback(
+    (bandId: string, lat: number, lng: number) => {
+      const now = Date.now();
+      const targetBandId = bandId === 'primary-child' ? trackedSession?.bandId || '' : bandId;
+      if (!targetBandId) return;
+
+      const targetSess = sessions.find((s) => s.bandId === targetBandId);
+      const prevSteps = targetSess?.childPos?.steps || 0;
+      const nextChildPos: GpsPoint = {
+        lat,
+        lng,
+        accuracy: 2,
+        speed: 1.4,
+        ts: now,
+        isCoarse: false,
+        steps: Math.max(2, prevSteps + 2),
+        moved: true,
+      };
+
+      setSelectedBandId(targetBandId);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.bandId === targetBandId
+            ? { ...s, childPos: nextChildPos, calibration: null }
+            : s
+        )
+      );
+      syncRef.current?.publishChildPos(targetBandId, nextChildPos);
+
+      // If child moved outside the configured safe radius, release any prior post-reunion lock so Red Alert fires immediately!
+      const refParent = parentNavPos || effectiveParentPos || myGpsPos;
+      if (refParent && targetSess) {
+        const nextDist = haversineMeters(refParent, nextChildPos);
+        if (nextDist > targetSess.safeRadiusMeters + 0.25 && safeLockByBand[targetBandId]) {
+          clearAlertSuppression(targetBandId);
+          setSafeLockByBand((prev) => ({ ...prev, [targetBandId]: false }));
+        }
+      }
+    },
+    [trackedSession?.bandId, sessions, parentNavPos, effectiveParentPos, myGpsPos, safeLockByBand]
+  );
+
+  // Move currently selected Child N/S/E/W in meters from its current position
+  const handleMoveChildDirection = useCallback(
+    (northMeters: number, eastMeters: number) => {
+      if (!trackedSession) {
+        showToast('info', 'أضف طفلاً أولاً لاختبار المسافة');
+        return;
+      }
+      const origin = effectiveChildPos || effectiveParentPos || myGpsPos;
+      if (!origin) {
+        showToast('info', 'ثبّت موقعك بالدبوس أولاً');
+        return;
+      }
+      const shifted = offsetMeters(origin, northMeters, eastMeters);
+      handleMoveChildToLocation(trackedSession.bandId, shifted.lat, shifted.lng);
+    },
+    [trackedSession, effectiveChildPos, effectiveParentPos, myGpsPos, handleMoveChildToLocation, showToast]
+  );
+
+  // Return selected Child cleanly back to the pinned Parent location (0 م • آمن)
+  const handleReturnChildToParent = useCallback(() => {
+    performZeroPointCalibration('reunion');
+  }, [performZeroPointCalibration]);
+
   const handleResetParentMovement = useCallback(() => {
+    const anchor = myGpsPosRef.current;
     setParentNavPos(null);
     setVerifiedGpsBreach(false);
     localMovedRef.current = false;
     setStepCount(0);
-    if (myGpsPosRef.current) {
-      stepTrackerRef.current?.syncAnchor(myGpsPosRef.current, true);
+    if (anchor) {
+      const cleanAnchor: GpsPoint = { ...anchor, ts: Date.now(), steps: 0, moved: false };
+      stepTrackerRef.current?.syncAnchor(cleanAnchor, true);
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.status !== 'active') return s;
+          const hasExternalBand =
+            Date.now() - (externalHighAccWristbandRef.current[s.bandId] || 0) < 15000;
+          if (hasExternalBand) return s;
+          syncRef.current?.publishChildPos(s.bandId, cleanAnchor);
+          return { ...s, childPos: cleanAnchor, calibration: null };
+        })
+      );
     }
     stopEmergencyAlarm();
     closeEmergencyNotification();
-    showToast('success', 'تمت العودة لموقع GPS الحقيقي وتصفير الخطوات');
+    showToast('success', 'تمت إعادة الجميع لنقطة التثبيت وتصفير المسافة (0 م)');
   }, [showToast]);
 
   // Delete a single child cleanly from map, pills, QR print, alerts & localStorage
@@ -1550,9 +1672,11 @@ export default function App() {
     showToast('info', 'تم حذف جميع الأطفال من الخريطة');
   }, [sessions, showToast]);
 
-  // Ultra-precise live GPS refresh (runs multi-sample GNSS burst & resets Kalman filter + step tracker to sharpest lock)
+  // Refresh GPS (respects user-pinned location if locked; otherwise runs ultra-precise GNSS burst)
   const handleRefreshGps = useCallback(() => {
-    manualLocationLockedRef.current = false;
+    if (manualLocationLockedRef.current) {
+      return;
+    }
     localMovedRef.current = false;
     setStepCount(0);
     setParentNavPos(null);
@@ -1563,7 +1687,7 @@ export default function App() {
       targetSamples: 4,
       idealAccuracyMeters: 5,
     }).then((bestFix) => {
-      if (!bestFix) return;
+      if (!bestFix || manualLocationLockedRef.current) return;
       const seeded: GpsPoint = { ...myGpsFilterRef.current.seed(bestFix), steps: 0, moved: false };
       setMyGpsPos(seeded);
       stepTrackerRef.current?.syncAnchor(seeded, true);
@@ -1571,28 +1695,65 @@ export default function App() {
     });
   }, []);
 
-  // Optional 1-tap exact location pinning on map (useful on desktops/laptops where Wi-Fi geolocation is inaccurate)
+  // Explicitly unlock pinned location and return to live hardware GPS
+  const handleUnlockToLiveGps = useCallback(() => {
+    savePinnedLocation(null);
+    manualLocationLockedRef.current = false;
+    setIsLocationPinned(false);
+    localMovedRef.current = false;
+    setStepCount(0);
+    setParentNavPos(null);
+
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+    acquireUltraPreciseFix({
+      maxDurationMs: 2800,
+      targetSamples: 4,
+      idealAccuracyMeters: 5,
+    }).then((bestFix) => {
+      if (!bestFix || manualLocationLockedRef.current) return;
+      const seeded: GpsPoint = { ...myGpsFilterRef.current.seed(bestFix), steps: 0, moved: false };
+      setMyGpsPos(seeded);
+      stepTrackerRef.current?.syncAnchor(seeded, true);
+      setGpsError(null);
+      showToast('info', 'تم الانتقال لتحديد الموقع التلقائي عبر GPS');
+    });
+  }, [showToast]);
+
+  // Pin & permanently lock exact standing location on the map (persisted in localStorage, immune to Wi-Fi GPS drift!)
   const handleSetManualLocation = useCallback(
     (lat: number, lng: number) => {
       const now = Date.now();
       const pinned: GpsPoint = {
         lat,
         lng,
-        accuracy: 3,
+        accuracy: 2,
         speed: 0,
         ts: now,
         isCoarse: false,
         steps: 0,
         moved: false,
       };
+      savePinnedLocation(pinned);
       manualLocationLockedRef.current = true;
+      setIsLocationPinned(true);
       localMovedRef.current = false;
       setStepCount(0);
       setParentNavPos(null);
+      setVerifiedGpsBreach(false);
+      stopEmergencyAlarm();
+      closeEmergencyNotification();
       myGpsFilterRef.current.seed(pinned);
       stepTrackerRef.current?.syncAnchor(pinned, true);
       setMyGpsPos(pinned);
       setGpsError(null);
+
+      const pinCalibration: CalibrationState = {
+        latBias: 0,
+        lngBias: 0,
+        anchoredPoint: pinned,
+        calibratedAt: now,
+        version: now,
+      };
 
       if (route.mode === 'booth') {
         setSessions((prev) =>
@@ -1604,40 +1765,53 @@ export default function App() {
               ...s,
               childPos: hasExternalBand ? s.childPos : pinned,
               calibration: hasExternalBand ? s.calibration : null,
+              tamperActive: false,
             };
             syncRef.current?.publishMeta(updated);
             if (!hasExternalBand) {
               syncRef.current?.publishChildPos(s.bandId, pinned);
+              syncRef.current?.publishCalibration(s.bandId, pinCalibration);
             }
             return updated;
           })
         );
       } else if (route.mode === 'parent' && route.bandId) {
         syncRef.current?.publishParentPos(route.bandId, pinned);
+        syncRef.current?.publishCalibration(route.bandId, pinCalibration);
+        syncRef.current?.publishChildPos(route.bandId, pinned);
         setSessions((prev) =>
-          prev.map((s) => (s.bandId === route.bandId ? { ...s, parentPos: pinned } : s))
+          prev.map((s) =>
+            s.bandId === route.bandId
+              ? { ...s, parentPos: pinned, childPos: pinned, calibration: pinCalibration }
+              : s
+          )
         );
       }
 
       playSoftConfirm();
-      showToast('success', 'تم تثبيت موقعك الحقيقي على الخريطة');
+      showToast('success', 'تم تثبيت موقعك بالدبوس بدقة 100%', 'جميع الأطفال متمركزون عند موقعك (0 م)');
     },
     [route.mode, route.bandId, showToast]
   );
 
-  // Map Corner Button: "تحديث ومطابقة الموقع الحالي" (runs ultra-precise GNSS burst before zero-point lock)
+  // Map Corner Button: "تحديث ومطابقة الموقع الحالي" (respects pinned location if locked!)
   const handleCalibrateNow = useCallback(() => {
-    manualLocationLockedRef.current = false;
     localMovedRef.current = false;
     setStepCount(0);
     setParentNavPos(null);
+    if (manualLocationLockedRef.current && myGpsPosRef.current) {
+      const lockedFix: GpsPoint = { ...myGpsPosRef.current, ts: Date.now(), steps: 0, moved: false };
+      stepTrackerRef.current?.syncAnchor(lockedFix, true);
+      performZeroPointCalibration('manual', lockedFix);
+      return;
+    }
     if (typeof navigator !== 'undefined' && navigator.geolocation) {
       acquireUltraPreciseFix({
         maxDurationMs: 2800,
         targetSamples: 4,
         idealAccuracyMeters: 5,
       }).then((bestFix) => {
-        if (bestFix) {
+        if (bestFix && !manualLocationLockedRef.current) {
           const seeded: GpsPoint = { ...myGpsFilterRef.current.seed(bestFix), steps: 0, moved: false };
           setMyGpsPos(seeded);
           stepTrackerRef.current?.syncAnchor(seeded, true);
@@ -1831,6 +2005,11 @@ export default function App() {
           onCalibrateNow={handleCalibrateNow}
           onRefreshGps={handleRefreshGps}
           onSetManualLocation={handleSetManualLocation}
+          onUnlockToLiveGps={handleUnlockToLiveGps}
+          isLocationPinned={isLocationPinned}
+          onMoveChildToLocation={handleMoveChildToLocation}
+          onMoveChildDirection={handleMoveChildDirection}
+          onReturnChildToParent={handleReturnChildToParent}
           onMoveParentDirection={handleMoveParentDirection}
           onStepTowardChild={handleStepTowardChild}
           onResetParentMovement={handleResetParentMovement}
@@ -1895,6 +2074,11 @@ export default function App() {
             onCalibrateNow={trackedSession ? handleCalibrateNow : undefined}
             onRefreshGps={handleRefreshGps}
             onSetManualLocation={handleSetManualLocation}
+            onUnlockToLiveGps={handleUnlockToLiveGps}
+            isLocationPinned={isLocationPinned}
+            onMoveChildToLocation={handleMoveChildToLocation}
+            onMoveChildDirection={trackedSession ? handleMoveChildDirection : undefined}
+            onReturnChildToParent={trackedSession ? handleReturnChildToParent : undefined}
             onMoveParentDirection={handleMoveParentDirection}
             onStepTowardChild={trackedSession ? handleStepTowardChild : undefined}
             onResetParentMovement={handleResetParentMovement}

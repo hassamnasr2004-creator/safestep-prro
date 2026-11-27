@@ -74,6 +74,11 @@ interface LiveGpsMapProps {
   onCalibrateNow?: () => void;
   onRefreshGps?: () => void;
   onSetManualLocation?: (lat: number, lng: number) => void;
+  onUnlockToLiveGps?: () => void;
+  isLocationPinned?: boolean;
+  onMoveChildToLocation?: (bandId: string, lat: number, lng: number) => void;
+  onMoveChildDirection?: (northMeters: number, eastMeters: number) => void;
+  onReturnChildToParent?: () => void;
   onMoveParentDirection?: (northMeters: number, eastMeters: number) => void;
   onStepTowardChild?: () => void;
   onResetParentMovement?: () => void;
@@ -397,6 +402,11 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
   onCalibrateNow,
   onRefreshGps,
   onSetManualLocation,
+  onUnlockToLiveGps,
+  isLocationPinned = false,
+  onMoveChildToLocation,
+  onMoveChildDirection,
+  onReturnChildToParent,
   onMoveParentDirection,
   onStepTowardChild,
   onResetParentMovement,
@@ -409,16 +419,21 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
 }) => {
   const mapRef = useRef<google.maps.Map | null>(null);
   const [placingGate, setPlacingGate] = useState(false);
-  const [pickingMyLocation, setPickingMyLocation] = useState(false);
+  // Open Pin Placement Mode automatically on first launch until user pins their exact spot!
+  const [pickingMyLocation, setPickingMyLocation] = useState<boolean>(
+    () => !isLocationPinned && Boolean(onSetManualLocation)
+  );
   const [navPadOpen, setNavPadOpen] = useState(false);
+  const [navTarget, setNavTarget] = useState<'child' | 'parent'>('child');
   const [autoWalking, setAutoWalking] = useState(false);
   const [mapTypeId, setMapTypeId] = useState<MapStyleMode>('roadmap');
   const [is3DView, setIs3DView] = useState(false);
   const [hideLandmarks, setHideLandmarks] = useState(false);
 
-  // Automatically open the Parent Directional Movement Pad when entering guidance mode ("الرجوع للطفل")
+  // If user is in guidance mode ("الرجوع للطفل"), open directional pad focused on Parent walking to Child
   useEffect(() => {
     if (guidanceActive && onMoveParentDirection) {
+      setNavTarget('parent');
       setNavPadOpen(true);
     }
   }, [guidanceActive, onMoveParentDirection]);
@@ -495,6 +510,18 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
     });
   }, [childrenMarkers, childPos, childName, childStyleId, distanceMeters, isAlertActive]);
 
+  const handleConfirmCenterPin = useCallback(() => {
+    const map = mapRef.current;
+    if (!map || !onSetManualLocation) return;
+    const center = map.getCenter();
+    if (!center) return;
+    onSetManualLocation(center.lat(), center.lng());
+    setPickingMyLocation(false);
+    map.panTo({ lat: center.lat(), lng: center.lng() });
+    const z = map.getZoom() ?? 18;
+    if (z < 19) map.setZoom(19);
+  }, [onSetManualLocation]);
+
   const handleMapClick = useCallback(
     (ev: MapMouseEvent) => {
       const latLng = ev.detail.latLng;
@@ -504,7 +531,8 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         onSetManualLocation(latLng.lat, latLng.lng);
         setPickingMyLocation(false);
         mapRef.current?.panTo({ lat: latLng.lat, lng: latLng.lng });
-        mapRef.current?.setZoom(19);
+        const z = mapRef.current?.getZoom() ?? 18;
+        if (z < 19) mapRef.current?.setZoom(19);
         return;
       }
 
@@ -696,21 +724,34 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               </AdvancedMarker>
             ))}
 
-            {/* Upgraded Apple Find My Parent Live Pin ("موقعي") */}
+            {/* Upgraded Apple Find My Draggable & Pinnable Parent Live Pin ("موقعي") */}
             {parentPos && (
               <AdvancedMarker
                 position={{ lat: parentPos.lat, lng: parentPos.lng }}
                 anchorLeft="-50%"
                 anchorTop="-24%"
                 zIndex={200}
+                draggable={Boolean(onSetManualLocation)}
+                onDragEnd={(e) => {
+                  if (e.latLng && onSetManualLocation) {
+                    onSetManualLocation(e.latLng.lat(), e.latLng.lng());
+                  }
+                }}
               >
-                <div className="pointer-events-none flex flex-col items-center">
+                <div
+                  className={`flex flex-col items-center ${
+                    onSetManualLocation ? 'cursor-grab active:cursor-grabbing' : 'pointer-events-none'
+                  }`}
+                >
                   <div className="relative w-7 h-7 flex items-center justify-center">
                     <span className="ios-parent-pulse absolute inset-0 rounded-full bg-[#007AFF]/35" />
                     <span className="relative w-[18px] h-[18px] rounded-full bg-[#007AFF] border-[3px] border-white shadow-[0_4px_14px_rgba(0,122,255,0.5)]" />
                   </div>
-                  <span className="mt-1 px-2.5 py-0.5 rounded-full bg-white/95 text-[#1D1D1F] text-[11px] font-bold whitespace-nowrap shadow-[0_4px_12px_rgba(0,0,0,0.14)] border border-black/5">
-                    موقعي
+                  <span className="mt-1 px-2.5 py-0.5 rounded-full bg-white/95 text-[#1D1D1F] text-[11px] font-bold whitespace-nowrap shadow-[0_4px_12px_rgba(0,0,0,0.14)] border border-black/5 flex items-center gap-1">
+                    {isLocationPinned && (
+                      <MapPin className="w-3 h-3 text-[#007AFF] shrink-0" strokeWidth={2.4} />
+                    )}
+                    <span>{isLocationPinned ? 'موقعي مثبّت' : 'موقعي'}</span>
                   </span>
                 </div>
               </AdvancedMarker>
@@ -770,7 +811,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               </AdvancedMarker>
             )}
 
-            {/* All Added Children Live Drop-Pin Markers with Real Isolated Wristband Image */}
+            {/* All Added Children Live Draggable Drop-Pin Markers with Real Isolated Wristband Image */}
             {renderedChildren.map((child) => {
               const style = BAND_STYLE_MAP[child.styleId] || BAND_STYLE_MAP.midnight;
               const ringColor = child.isAlertActive
@@ -778,6 +819,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
                 : child.isSelected
                 ? '#007AFF'
                 : '#FFFFFF';
+              const canDragChild = Boolean(onMoveChildToLocation);
 
               return (
                 <AdvancedMarker
@@ -786,13 +828,23 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
                   anchorLeft="-50%"
                   anchorTop="-68%"
                   zIndex={child.isSelected ? 320 : 290}
+                  draggable={canDragChild}
+                  onDragEnd={(e) => {
+                    if (e.latLng && onMoveChildToLocation) {
+                      onMoveChildToLocation(child.bandId, e.latLng.lat(), e.latLng.lng());
+                    }
+                  }}
                   onClick={
                     onSelectChild ? () => onSelectChild(child.bandId) : undefined
                   }
                 >
                   <div
                     className={`flex flex-col items-center transition-transform ${
-                      onSelectChild ? 'cursor-pointer hover:scale-105' : 'pointer-events-none'
+                      canDragChild
+                        ? 'cursor-grab active:cursor-grabbing hover:scale-105'
+                        : onSelectChild
+                        ? 'cursor-pointer hover:scale-105'
+                        : 'pointer-events-none'
                     }`}
                     style={
                       child.pixelOffset.x !== 0 || child.pixelOffset.y !== 0
@@ -820,6 +872,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
                           src={style.imageUrl}
                           alt={child.childName}
                           referrerPolicy="no-referrer"
+                          draggable={false}
                           className="w-full h-full object-contain mix-blend-multiply select-none"
                         />
                         <span
@@ -993,7 +1046,7 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
           </button>
         </div>
 
-        {onMoveParentDirection && (
+        {(onMoveParentDirection || onMoveChildDirection) && (
           <button
             type="button"
             onClick={() => {
@@ -1001,8 +1054,8 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               setPickingMyLocation(false);
               setNavPadOpen((prev) => !prev);
             }}
-            title="تحريك الأب بالاتجاهات للوصول للطفل"
-            aria-label="تحريك الأب بالاتجاهات"
+            title="تحريك الطفل أو الأب بالاتجاهات لاختبار التنبيه"
+            aria-label="تحريك بالاتجاهات"
             aria-pressed={navPadOpen}
             className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
               navPadOpen || isParentManualMoving
@@ -1021,15 +1074,30 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               setPlacingGate(false);
               setPickingMyLocation((prev) => !prev);
             }}
-            title="تحديد موقعي الحقيقي يدوياً على الخريطة"
-            aria-label="تحديد موقعي الحقيقي يدوياً"
-            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+            title="تثبيت موقعي الحالي بدبوس على الخريطة"
+            aria-label="تثبيت موقعي بالدبوس"
+            aria-pressed={pickingMyLocation}
+            className={`h-10 px-3 rounded-full flex items-center gap-1.5 text-[11px] font-bold whitespace-nowrap transition-all active:scale-95 ${
               pickingMyLocation
-                ? 'bg-[#007AFF] text-white shadow-[0_6px_18px_rgba(0,122,255,0.38)]'
-                : 'ios-glass text-[#1D1D1F] hover:bg-white'
+                ? 'bg-[#007AFF] text-white shadow-[0_6px_20px_rgba(0,122,255,0.42)]'
+                : isLocationPinned
+                ? 'ios-glass text-[#1D1D1F] hover:bg-white border border-[#34C759]/40'
+                : 'bg-[#007AFF] text-white shadow-[0_6px_20px_rgba(0,122,255,0.38)]'
             }`}
           >
-            <MapPin className="w-[18px] h-[18px] sm:w-5 sm:h-5" strokeWidth={1.85} />
+            <MapPin
+              className={`w-3.5 h-3.5 shrink-0 ${
+                !pickingMyLocation && isLocationPinned ? 'text-[#34C759]' : 'text-white'
+              }`}
+              strokeWidth={2.2}
+            />
+            <span>
+              {pickingMyLocation
+                ? 'إلغاء الدبوس'
+                : isLocationPinned
+                ? 'الموقع مثبّت • تعديل'
+                : 'تثبيت موقعي بالدبوس'}
+            </span>
           </button>
         )}
 
@@ -1140,11 +1208,11 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         </div>
       )}
 
-      {/* Floating Parent Directional Movement Pad (Move Parent N/S/E/W or Walk Directly Toward Child) */}
-      {navPadOpen && onMoveParentDirection && (
+      {/* Floating Directional Movement Pad (Move Child away to test Meter Alert OR Move Parent toward Child) */}
+      {navPadOpen && (onMoveParentDirection || onMoveChildDirection) && (
         <div
           dir="rtl"
-          className="no-print fixed right-4 bottom-40 sm:bottom-24 sm:right-20 z-[1170] ios-glass rounded-[28px] p-3.5 w-56 shadow-[0_14px_40px_rgba(0,0,0,0.14)] space-y-3"
+          className="no-print fixed right-4 bottom-40 sm:bottom-24 sm:right-20 z-[1170] ios-glass rounded-[28px] p-3.5 w-60 shadow-[0_14px_40px_rgba(0,0,0,0.14)] space-y-3"
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -1156,12 +1224,20 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
                 />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-[#1D1D1F] truncate">حركة الأب بالاتجاهات</p>
+                <p className="text-[11px] font-bold text-[#1D1D1F] truncate">
+                  {navTarget === 'child' && onMoveChildDirection
+                    ? `تحريك الطفل (${childName || 'الطفل'})`
+                    : 'تحريك الأب بالاتجاهات'}
+                </p>
                 {childPos && distanceMeters !== null && (
-                  <p className="text-[10px] font-semibold text-[#007AFF] truncate tabular-nums">
+                  <p
+                    className={`text-[10px] font-bold truncate tabular-nums ${
+                      distanceMeters > safeRadiusMeters ? 'text-[#FF3B30]' : 'text-[#007AFF]'
+                    }`}
+                  >
                     {distanceMeters < 1
-                      ? 'عند الطفل (0 م)'
-                      : `${arabicDirection} • ${formatDistanceArabic(distanceMeters)}`}
+                      ? `آمن (0 م / ${safeRadiusMeters} م)`
+                      : `${formatDistanceArabic(distanceMeters)} / الحد ${safeRadiusMeters} م`}
                   </p>
                 )}
               </div>
@@ -1179,16 +1255,54 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
             </button>
           </div>
 
-          {/* 4-Way Compass D-Pad */}
+          {/* Child / Parent Toggle */}
+          {onMoveChildDirection && onMoveParentDirection && (
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-black/5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoWalking(false);
+                  setNavTarget('child');
+                }}
+                className={`py-1.5 rounded-full text-[11px] font-bold transition-all ${
+                  navTarget === 'child'
+                    ? 'bg-white text-[#007AFF] shadow-sm'
+                    : 'text-[#6E6E73] hover:text-[#1D1D1F]'
+                }`}
+              >
+                تحريك الطفل
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoWalking(false);
+                  setNavTarget('parent');
+                }}
+                className={`py-1.5 rounded-full text-[11px] font-bold transition-all ${
+                  navTarget === 'parent'
+                    ? 'bg-white text-[#007AFF] shadow-sm'
+                    : 'text-[#6E6E73] hover:text-[#1D1D1F]'
+                }`}
+              >
+                تحريك الأب
+              </button>
+            </div>
+          )}
+
+          {/* 4-Way Compass D-Pad (each press moves 1.5m accurately) */}
           <div className="grid grid-cols-3 gap-1.5 w-36 mx-auto" dir="ltr">
             <div />
             <button
               type="button"
               onClick={() => {
                 setAutoWalking(false);
-                onMoveParentDirection(1.5, 0);
+                if (navTarget === 'child' && onMoveChildDirection) {
+                  onMoveChildDirection(1.5, 0);
+                } else {
+                  onMoveParentDirection?.(1.5, 0);
+                }
               }}
-              title="شمال"
+              title="شمال (1.5 م)"
               aria-label="تحرك شمالاً"
               className="h-10 rounded-2xl bg-white hover:bg-[#007AFF] hover:text-white text-[#1D1D1F] border border-black/8 shadow-sm flex items-center justify-center transition-all active:scale-90"
             >
@@ -1200,9 +1314,13 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               type="button"
               onClick={() => {
                 setAutoWalking(false);
-                onMoveParentDirection(0, -1.5);
+                if (navTarget === 'child' && onMoveChildDirection) {
+                  onMoveChildDirection(0, -1.5);
+                } else {
+                  onMoveParentDirection?.(0, -1.5);
+                }
               }}
-              title="غرب"
+              title="غرب (1.5 م)"
               aria-label="تحرك غرباً"
               className="h-10 rounded-2xl bg-white hover:bg-[#007AFF] hover:text-white text-[#1D1D1F] border border-black/8 shadow-sm flex items-center justify-center transition-all active:scale-90"
             >
@@ -1212,28 +1330,47 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (navTarget === 'child' && onReturnChildToParent) {
+                  onReturnChildToParent();
+                  return;
+                }
                 if (!childPos || !onStepTowardChild) return;
                 setAutoWalking((prev) => !prev);
               }}
-              disabled={!childPos || !onStepTowardChild || (distanceMeters !== null && distanceMeters <= 1.2)}
-              title="التحرك تلقائياً نحو الطفل"
-              aria-label="التحرك تلقائياً نحو الطفل"
+              disabled={
+                navTarget === 'parent' &&
+                (!childPos || !onStepTowardChild || (distanceMeters !== null && distanceMeters <= 1.2))
+              }
+              title={
+                navTarget === 'child' ? 'إرجاع الطفل لمكاني (0 م)' : 'التحرك تلقائياً نحو الطفل'
+              }
+              aria-label={navTarget === 'child' ? 'إرجاع الطفل' : 'التحرك تلقائياً نحو الطفل'}
               className={`h-10 rounded-2xl flex items-center justify-center transition-all active:scale-90 disabled:opacity-40 ${
-                autoWalking
+                navTarget === 'child'
+                  ? 'bg-[#34C759] text-white shadow-[0_4px_12px_rgba(52,199,89,0.35)]'
+                  : autoWalking
                   ? 'bg-[#34C759] text-white shadow-[0_4px_12px_rgba(52,199,89,0.4)]'
                   : 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.3)]'
               }`}
             >
-              <Footprints className="w-4 h-4" strokeWidth={2.2} />
+              {navTarget === 'child' ? (
+                <RotateCcw className="w-4 h-4" strokeWidth={2.2} />
+              ) : (
+                <Footprints className="w-4 h-4" strokeWidth={2.2} />
+              )}
             </button>
 
             <button
               type="button"
               onClick={() => {
                 setAutoWalking(false);
-                onMoveParentDirection(0, 1.5);
+                if (navTarget === 'child' && onMoveChildDirection) {
+                  onMoveChildDirection(0, 1.5);
+                } else {
+                  onMoveParentDirection?.(0, 1.5);
+                }
               }}
-              title="شرق"
+              title="شرق (1.5 م)"
               aria-label="تحرك شرقاً"
               className="h-10 rounded-2xl bg-white hover:bg-[#007AFF] hover:text-white text-[#1D1D1F] border border-black/8 shadow-sm flex items-center justify-center transition-all active:scale-90"
             >
@@ -1245,9 +1382,13 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
               type="button"
               onClick={() => {
                 setAutoWalking(false);
-                onMoveParentDirection(-1.5, 0);
+                if (navTarget === 'child' && onMoveChildDirection) {
+                  onMoveChildDirection(-1.5, 0);
+                } else {
+                  onMoveParentDirection?.(-1.5, 0);
+                }
               }}
-              title="جنوب"
+              title="جنوب (1.5 م)"
               aria-label="تحرك جنوباً"
               className="h-10 rounded-2xl bg-white hover:bg-[#007AFF] hover:text-white text-[#1D1D1F] border border-black/8 shadow-sm flex items-center justify-center transition-all active:scale-90"
             >
@@ -1257,30 +1398,41 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 pt-1 border-t border-black/6">
-            {childPos && onStepTowardChild && (
+            {navTarget === 'child' && onReturnChildToParent ? (
               <button
                 type="button"
-                onClick={() => setAutoWalking((prev) => !prev)}
-                disabled={distanceMeters !== null && distanceMeters <= 1.2}
-                className={`flex-1 py-2 px-2.5 rounded-full text-[11px] font-bold transition-all active:scale-95 disabled:opacity-45 ${
-                  autoWalking
-                    ? 'bg-[#34C759] text-white'
-                    : 'bg-[#007AFF]/12 text-[#007AFF] hover:bg-[#007AFF]/20'
-                }`}
+                onClick={onReturnChildToParent}
+                className="flex-1 py-2 px-2.5 rounded-full text-[11px] font-bold bg-[#34C759]/14 text-[#1E8E3E] hover:bg-[#34C759]/22 transition-all active:scale-95"
               >
-                {autoWalking ? 'إيقاف السير' : 'التوجه للطفل'}
+                إرجاع الطفل عند الدبوس (0 م)
               </button>
+            ) : (
+              childPos &&
+              onStepTowardChild && (
+                <button
+                  type="button"
+                  onClick={() => setAutoWalking((prev) => !prev)}
+                  disabled={distanceMeters !== null && distanceMeters <= 1.2}
+                  className={`flex-1 py-2 px-2.5 rounded-full text-[11px] font-bold transition-all active:scale-95 disabled:opacity-45 ${
+                    autoWalking
+                      ? 'bg-[#34C759] text-white'
+                      : 'bg-[#007AFF]/12 text-[#007AFF] hover:bg-[#007AFF]/20'
+                  }`}
+                >
+                  {autoWalking ? 'إيقاف السير' : 'التوجه للطفل'}
+                </button>
+              )
             )}
 
-            {isParentManualMoving && onResetParentMovement && (
+            {onResetParentMovement && (
               <button
                 type="button"
                 onClick={() => {
                   setAutoWalking(false);
                   onResetParentMovement();
                 }}
-                title="العودة لموقع GPS الحقيقي"
-                aria-label="العودة لموقع GPS الحقيقي"
+                title="تصفير المسافة والعودة للدبوس"
+                aria-label="تصفير المسافة والعودة للدبوس"
                 className="w-8 h-8 rounded-full bg-black/5 hover:bg-black/10 text-[#1D1D1F] flex items-center justify-center shrink-0 transition-transform active:scale-95"
               >
                 <RotateCcw className="w-3.5 h-3.5" strokeWidth={2.2} />
@@ -1290,10 +1442,78 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         </div>
       )}
 
-      {pickingMyLocation && (
-        <div className="no-print fixed top-16 left-1/2 -translate-x-1/2 z-[1100] ios-glass rounded-full px-4 py-1.5 text-xs font-semibold text-[#007AFF]">
-          اضغط على موقعك الحقيقي على الخريطة لتثبيته
-        </div>
+      {/* Interactive Center Drop-Pin Crosshair & Confirmation Bar for Pinning Exact Standing Location */}
+      {pickingMyLocation && onSetManualLocation && (
+        <>
+          {/* Center Drop Pin hovering directly over exact map center */}
+          <div className="no-print pointer-events-none fixed inset-0 z-[1120] flex items-center justify-center">
+            <div className="relative flex flex-col items-center -translate-y-6">
+              <div className="px-3 py-1 rounded-full bg-[#1D1D1F] text-white text-[11px] font-bold shadow-[0_6px_18px_rgba(0,0,0,0.28)] mb-1.5 whitespace-nowrap">
+                موقعك هنا
+              </div>
+              <div className="w-11 h-11 rounded-full bg-[#007AFF] border-[3.5px] border-white text-white flex items-center justify-center shadow-[0_10px_28px_rgba(0,122,255,0.5)]">
+                <MapPin className="w-5 h-5 fill-white/25" strokeWidth={2.4} />
+              </div>
+              <div className="w-0.5 h-4 bg-[#007AFF] -mt-0.5 shadow-sm" />
+              <div className="w-3 h-3 rounded-full bg-[#007AFF]/35 border-2 border-[#007AFF] flex items-center justify-center">
+                <div className="w-1.5 h-1.5 rounded-full bg-[#007AFF]" />
+              </div>
+            </div>
+          </div>
+
+          {/* Sleek Apple-style Pin Confirmation Floating Bar */}
+          <div
+            dir="rtl"
+            className="no-print fixed top-16 left-1/2 -translate-x-1/2 z-[1190] w-[calc(100vw-2rem)] max-w-md ios-glass rounded-[28px] p-3.5 sm:p-4 shadow-[0_16px_44px_rgba(0,0,0,0.16)] border border-[#007AFF]/20 space-y-2.5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-full bg-[#007AFF]/12 text-[#007AFF] flex items-center justify-center shrink-0">
+                  <MapPin className="w-4 h-4" strokeWidth={2.3} />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-bold text-[#1D1D1F]">
+                    ثبّت مكان وقوفك بالدبوس
+                  </p>
+                  <p className="text-[11px] text-[#6E6E73]">
+                    حرّك الخريطة تحت الدبوس أو اضغط على مكانك مباشرة
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPickingMyLocation(false)}
+                aria-label="إغلاق"
+                className="w-7 h-7 rounded-full bg-black/5 hover:bg-black/10 text-[#6E6E73] flex items-center justify-center shrink-0"
+              >
+                <X className="w-3.5 h-3.5" strokeWidth={2.2} />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleConfirmCenterPin}
+                className="flex-1 py-2.5 px-4 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-[0_8px_20px_rgba(0,122,255,0.34)] transition-transform active:scale-95"
+              >
+                <CheckCircle2 className="w-4 h-4" strokeWidth={2.2} />
+                <span>تثبيت الموقع هنا</span>
+              </button>
+              {onUnlockToLiveGps && isLocationPinned && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickingMyLocation(false);
+                    onUnlockToLiveGps();
+                  }}
+                  className="py-2.5 px-3.5 rounded-full bg-black/5 hover:bg-black/10 text-[#1D1D1F] text-[11px] font-bold whitespace-nowrap transition-transform active:scale-95"
+                >
+                  GPS تلقائي
+                </button>
+              )}
+            </div>
+          </div>
+        </>
       )}
 
       {placingGate && (

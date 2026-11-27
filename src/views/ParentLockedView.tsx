@@ -26,6 +26,11 @@ interface ParentLockedViewProps {
   onCalibrateNow: () => void;
   onRefreshGps?: () => void;
   onSetManualLocation?: (lat: number, lng: number) => void;
+  onUnlockToLiveGps?: () => void;
+  isLocationPinned?: boolean;
+  onMoveChildToLocation?: (bandId: string, lat: number, lng: number) => void;
+  onMoveChildDirection?: (northMeters: number, eastMeters: number) => void;
+  onReturnChildToParent?: () => void;
   onMoveParentDirection?: (northMeters: number, eastMeters: number) => void;
   onStepTowardChild?: () => void;
   onResetParentMovement?: () => void;
@@ -54,6 +59,11 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   onCalibrateNow,
   onRefreshGps,
   onSetManualLocation,
+  onUnlockToLiveGps,
+  isLocationPinned = false,
+  onMoveChildToLocation,
+  onMoveChildDirection,
+  onReturnChildToParent,
   onMoveParentDirection,
   onStepTowardChild,
   onResetParentMovement,
@@ -101,6 +111,11 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         onCalibrateNow={onCalibrateNow}
         onRefreshGps={onRefreshGps}
         onSetManualLocation={onSetManualLocation}
+        onUnlockToLiveGps={onUnlockToLiveGps}
+        isLocationPinned={isLocationPinned}
+        onMoveChildToLocation={onMoveChildToLocation}
+        onMoveChildDirection={onMoveChildDirection}
+        onReturnChildToParent={onReturnChildToParent}
         onMoveParentDirection={onMoveParentDirection}
         onStepTowardChild={onStepTowardChild}
         onResetParentMovement={onResetParentMovement}
