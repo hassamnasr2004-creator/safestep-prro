@@ -40,8 +40,9 @@ interface ParentLockedViewProps {
   onResetParentMovement?: () => void;
   isParentManualMoving?: boolean;
   stepCount?: number;
+  walkingSensorEnabled?: boolean;
   motionPermNeeded?: boolean;
-  onEnableMotionSensors?: () => void;
+  onToggleWalkingSensor?: () => void;
 }
 
 export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
@@ -73,8 +74,9 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
   onResetParentMovement,
   isParentManualMoving,
   stepCount = 0,
+  walkingSensorEnabled = false,
   motionPermNeeded = false,
-  onEnableMotionSensors,
+  onToggleWalkingSensor,
 }) => {
   const [showPin, setShowPin] = useState(false);
   const [pinModeOpen, setPinModeOpen] = useState(false);
@@ -127,8 +129,9 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
         isParentManualMoving={isParentManualMoving}
         onArrivedAtChild={onArrivedAtChild}
         stepCount={stepCount}
+        walkingSensorEnabled={walkingSensorEnabled}
         motionPermNeeded={motionPermNeeded}
-        onEnableMotionSensors={onEnableMotionSensors}
+        onToggleWalkingSensor={onToggleWalkingSensor}
         hideBottomStatusOnMobile={true}
         onPinModeChange={setPinModeOpen}
         bottomBarOffsetClass="bottom-5"
@@ -157,10 +160,20 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                <div className="px-2.5 py-1.5 rounded-full bg-[#007AFF]/10 text-[#007AFF] text-[11px] font-bold tabular-nums flex items-center gap-1">
-                  <Footprints className="w-3.5 h-3.5" strokeWidth={2.1} />
-                  <span>{stepLabel}</span>
-                </div>
+                {onToggleWalkingSensor && (
+                  <button
+                    type="button"
+                    onClick={onToggleWalkingSensor}
+                    className={`px-2.5 py-1.5 rounded-full text-[11px] font-bold tabular-nums flex items-center gap-1 transition-all active:scale-95 ${
+                      walkingSensorEnabled
+                        ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.28)]'
+                        : 'bg-black/6 text-[#6E6E73] hover:bg-black/10'
+                    }`}
+                  >
+                    <Footprints className="w-3.5 h-3.5" strokeWidth={2.1} />
+                    <span>{walkingSensorEnabled ? stepLabel : 'تفعيل المشي'}</span>
+                  </button>
+                )}
                 <div
                   className={`px-3.5 py-1.5 rounded-full text-xs font-bold tabular-nums ${
                     activeAlert
@@ -172,17 +185,6 @@ export const ParentLockedView: React.FC<ParentLockedViewProps> = ({
                 </div>
               </div>
             </div>
-
-            {motionPermNeeded && onEnableMotionSensors && (
-              <button
-                type="button"
-                onClick={onEnableMotionSensors}
-                className="w-full py-2.5 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-[0_6px_16px_rgba(0,122,255,0.3)] transition-transform active:scale-95"
-              >
-                <Footprints className="w-4 h-4" strokeWidth={2.2} />
-                <span>تفعيل حساس الخطوات اللحظي</span>
-              </button>
-            )}
 
             {session?.returnPin && (
               <div className="pt-3 border-t border-[#E5E5EA]/80 flex items-center justify-between gap-3">

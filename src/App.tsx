@@ -146,6 +146,8 @@ export default function App() {
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [verifiedGpsBreach, setVerifiedGpsBreach] = useState(false);
   const [stepCount, setStepCount] = useState(0);
+  // Default OFF so sitting at a table or tapping the phone NEVER creates phantom walking steps!
+  const [walkingSensorEnabled, setWalkingSensorEnabled] = useState(false);
   const [motionPermNeeded, setMotionPermNeeded] = useState<boolean>(() =>
     needsMotionPermissionPrompt()
   );
@@ -476,20 +478,42 @@ export default function App() {
     safeLockByBandRef.current = safeLockByBand;
   }, [safeLockByBand]);
 
-  // Explicit iOS 13+ Motion Sensor permission trigger
-  const handleEnableMotionSensors = useCallback(async () => {
-    const granted = await requestMotionSensorPermission();
-    if (granted) {
-      setMotionPermNeeded(false);
-      stepTrackerRef.current?.start();
-      playSoftConfirm();
-      showToast('success', 'تم تفعيل حساس الخطوات اللحظي');
-    } else {
-      showToast('info', 'يرجى السماح بحساس الحركة من إعدادات المتصفح');
+  // Explicit User Toggle for Rhythm-Locked Walking Sensor (OFF by default -> ZERO phantom steps!)
+  const handleToggleWalkingSensor = useCallback(async () => {
+    if (walkingSensorEnabled) {
+      stepTrackerRef.current?.stop();
+      setWalkingSensorEnabled(false);
+      localMovedRef.current = false;
+      setStepCount(0);
+      if (myGpsPosRef.current) {
+        stepTrackerRef.current?.syncAnchor(myGpsPosRef.current, true);
+      }
+      showToast('info', 'تم إيقاف حساس المشي', 'الموقع ثابت 100% بدون أي تشويش');
+      return;
     }
-  }, [showToast]);
 
-  // Real-time Footstep & Compass Dead-Reckoning Tracker (0.72m per real step)
+    if (needsMotionPermissionPrompt()) {
+      const granted = await requestMotionSensorPermission();
+      if (!granted) {
+        showToast('info', 'يرجى السماح بحساس الحركة من إعدادات المتصفح');
+        return;
+      }
+      setMotionPermNeeded(false);
+    }
+
+    const anchor = parentNavPosRef.current || myGpsPosRef.current;
+    if (anchor) {
+      stepTrackerRef.current?.syncAnchor(anchor, true);
+    }
+    setStepCount(0);
+    localMovedRef.current = false;
+    stepTrackerRef.current?.start();
+    setWalkingSensorEnabled(true);
+    playSoftConfirm();
+    showToast('success', 'تم تفعيل حساس المشي الحقيقي', 'يبدأ الحساب بعد 3 خطوات متتالية منتظمة');
+  }, [walkingSensorEnabled, showToast]);
+
+  // Real-time Rhythm-Locked Footstep & Compass Dead-Reckoning Tracker (ONLY runs when user enables Walking Mode!)
   useEffect(() => {
     const tracker = new StepDeadReckoningTracker((ev) => {
       const now = Date.now();
@@ -507,7 +531,7 @@ export default function App() {
       const activeSess = trackedSessionRef.current;
 
       // On Booth mode without an external Parent phone, keep children anchored at starting spot
-      // and advance Parent position step-by-step so walking even with 1 phone works live!
+      // and advance Parent position step-by-step so real walking even with 1 phone works live!
       if (route.mode === 'booth') {
         const hasExtParent =
           activeSess && Boolean(externalParentLastSeenRef.current[activeSess.bandId]);
@@ -534,7 +558,7 @@ export default function App() {
       }
 
       // If user genuinely walks away after clicking "تم الوصول", unlock safe latch once distance crosses limit
-      if (activeSess && ev.stepCount >= 2 && safeLockByBandRef.current[activeSess.bandId]) {
+      if (activeSess && ev.stepCount >= 3 && safeLockByBandRef.current[activeSess.bandId]) {
         const childAnchor = applyCalibrationToChild(
           activeSess.childPos || myGpsPosRef.current,
           activeSess.calibration
@@ -545,7 +569,7 @@ export default function App() {
             : childAnchor;
         if (refOther) {
           const d = haversineMeters(steppedPos, refOther);
-          if (d > activeSess.safeRadiusMeters + 0.3) {
+          if (d > activeSess.safeRadiusMeters) {
             clearAlertSuppression(activeSess.bandId);
             setSafeLockByBand((prev) => ({ ...prev, [activeSess.bandId]: false }));
           }
@@ -558,29 +582,10 @@ export default function App() {
       tracker.syncAnchor(myGpsPosRef.current, false);
     }
 
-    if (!needsMotionPermissionPrompt()) {
-      tracker.start();
-    } else {
-      // Automatically request iOS motion permission cleanly on first tap anywhere
-      const unlockMotionOnGesture = () => {
-        requestMotionSensorPermission().then((granted) => {
-          if (granted) {
-            setMotionPermNeeded(false);
-            tracker.start();
-          }
-        });
-      };
-      window.addEventListener('pointerdown', unlockMotionOnGesture, { once: true });
-      return () => {
-        window.removeEventListener('pointerdown', unlockMotionOnGesture);
-        tracker.stop();
-        stepTrackerRef.current = null;
-      };
-    }
-
     return () => {
       tracker.stop();
       stepTrackerRef.current = null;
+      setWalkingSensorEnabled(false);
     };
   }, [route.mode]);
 
@@ -902,17 +907,15 @@ export default function App() {
 
     const parentOutdoorWalk = Boolean(
       effectiveParentPos &&
-        !isCoarseFix(effectiveParentPos) &&
-        effectiveParentPos.accuracy <= 15 &&
+        effectiveParentPos.accuracy <= 10 &&
         typeof effectiveParentPos.speed === 'number' &&
-        effectiveParentPos.speed >= 0.65
+        effectiveParentPos.speed >= 0.85
     );
     const childOutdoorWalk = Boolean(
       effectiveChildPos &&
-        !isCoarseFix(effectiveChildPos) &&
-        effectiveChildPos.accuracy <= 15 &&
+        effectiveChildPos.accuracy <= 10 &&
         typeof effectiveChildPos.speed === 'number' &&
-        effectiveChildPos.speed >= 0.65
+        effectiveChildPos.speed >= 0.85
     );
     return parentOutdoorWalk || childOutdoorWalk;
   }, [parentNavPos, effectiveParentPos, effectiveChildPos]);
@@ -920,10 +923,29 @@ export default function App() {
   const liveDistanceMeters = useMemo(() => {
     if (!effectiveParentPos || !effectiveChildPos) return null;
     const rawDist = haversineMeters(effectiveParentPos, effectiveChildPos);
-    // While completely stationary (0 footsteps, no walking), suppress small indoor GPS micro-drift cleanly to 0 م
-    if (!hasGenuineMovement && rawDist < 4.5) return 0;
+    const explicitMove =
+      Boolean(parentNavPos) ||
+      Boolean(effectiveParentPos.moved) ||
+      Boolean(effectiveChildPos.moved);
+
+    if (explicitMove) {
+      return rawDist < 0.6 ? 0 : rawDist;
+    }
+
+    // Zero-Noise Indoor Lock: When nobody explicitly moved (no drag, arrows, or enabled walking steps),
+    // ignore indoor GPS/Wi-Fi drift (>10m accuracy) and overlapping satellite error circles completely!
+    const bothTrueOutdoorGnss =
+      effectiveParentPos.accuracy <= 10 && effectiveChildPos.accuracy <= 10;
+    if (!bothTrueOutdoorGnss) {
+      return 0;
+    }
+
+    const uncertaintyFloor = Math.max(3.0, (effectiveParentPos.accuracy + effectiveChildPos.accuracy) * 0.45);
+    if (!hasGenuineMovement && rawDist < uncertaintyFloor) {
+      return 0;
+    }
     return rawDist < 0.6 ? 0 : rawDist;
-  }, [effectiveParentPos, effectiveChildPos, hasGenuineMovement]);
+  }, [effectiveParentPos, effectiveChildPos, parentNavPos, hasGenuineMovement]);
 
   // If the remote phone genuinely walks away after reunion, unlock safe latch cleanly
   useEffect(() => {
@@ -958,10 +980,10 @@ export default function App() {
     effectiveChildPos,
   ]);
 
-  // Precision Alert Verification:
-  // 1) Instant deterministic Red Alert on footsteps, map drag, 1-tap placement, or directional arrows
-  // 2) Reliable 1.2s sustained breach confirmation for real 2-phone GPS walking (even if speed === null)
-  // 3) ZERO false alerts while standing still at 0 م!
+  // Zero-Noise Precision Alert Verification:
+  // 1) Instant deterministic Red Alert on map drag, 1-tap placement, directional arrows, or enabled 3-stride walking
+  // 2) Strict <=10m outdoor GNSS + uncertainty margin + 2.5s confirmation for pure GPS separation
+  // 3) GUARANTEED ZERO false alerts while standing/sitting still indoors!
   useEffect(() => {
     if (!trackedSession || trackedSession.status !== 'active') {
       setVerifiedGpsBreach(false);
@@ -979,26 +1001,37 @@ export default function App() {
       Boolean(effectiveParentPos?.moved) ||
       Boolean(effectiveChildPos?.moved);
 
-    // Real-time footsteps, map drag, or directional arrows: trigger the EXACT instant child crosses safeRadiusMeters!
+    // Explicit child/parent movement (drag, 1-tap, arrows, or enabled rhythm-locked walking): instant exact trigger!
     if (stepOrManualDriven) {
       setVerifiedGpsBreach(liveDistanceMeters > trackedSession.safeRadiusMeters);
       return;
     }
 
-    // Real 2-phone GPS walking (even when browser reports speed === null and motion sensors aren't granted):
-    // Confirm sustained high-accuracy separation outside safeRadiusMeters for 1.2s before firing
-    const bothAccurate = !isCoarseFix(effectiveParentPos) && !isCoarseFix(effectiveChildPos);
-    const isRealGpsBreach =
-      bothAccurate && liveDistanceMeters > trackedSession.safeRadiusMeters + 0.5;
+    // Pure background GPS (indoors NEVER fires; only true <=10m outdoor satellite GNSS beyond uncertainty margin!)
+    const bothTrueOutdoorGnss =
+      Boolean(effectiveParentPos && effectiveParentPos.accuracy <= 10) &&
+      Boolean(effectiveChildPos && effectiveChildPos.accuracy <= 10);
 
-    if (!isRealGpsBreach) {
+    if (!bothTrueOutdoorGnss || !effectiveParentPos || !effectiveChildPos) {
+      setVerifiedGpsBreach(false);
+      return;
+    }
+
+    const uncertaintyMargin = Math.max(
+      2.0,
+      (effectiveParentPos.accuracy + effectiveChildPos.accuracy) * 0.4
+    );
+    const isVerifiedOutdoorBreach =
+      liveDistanceMeters > trackedSession.safeRadiusMeters + uncertaintyMargin;
+
+    if (!isVerifiedOutdoorBreach) {
       setVerifiedGpsBreach(false);
       return;
     }
 
     const confirmTimer = window.setTimeout(() => {
       setVerifiedGpsBreach(true);
-    }, 1200);
+    }, 2500);
 
     return () => {
       window.clearTimeout(confirmTimer);
@@ -1040,18 +1073,20 @@ export default function App() {
         sess.calibration?.anchoredPoint ||
         null;
 
-      const bandMoved =
-        Boolean(parentNavPos) ||
-        Boolean(refParent?.moved) ||
-        Boolean(calibratedChild?.moved) ||
-        (!isCoarseFix(refParent) && !isCoarseFix(calibratedChild));
+      const isMovedExplicitly =
+        Boolean(parentNavPos) || Boolean(refParent?.moved) || Boolean(calibratedChild?.moved);
+      const bothTrueOutdoorGnss =
+        Boolean(refParent && refParent.accuracy <= 10) &&
+        Boolean(calibratedChild && calibratedChild.accuracy <= 10);
 
       const dist =
         refParent && calibratedChild
           ? (() => {
               const d = haversineMeters(refParent, calibratedChild);
-              if (!parentNavPos && !refParent?.moved && !calibratedChild?.moved && d < 4.5) return 0;
-              return d < 0.6 ? 0 : d;
+              if (isMovedExplicitly) return d < 0.6 ? 0 : d;
+              if (!bothTrueOutdoorGnss) return 0;
+              const floor = Math.max(3.0, (refParent.accuracy + calibratedChild.accuracy) * 0.45);
+              return d < floor ? 0 : d;
             })()
           : null;
 
@@ -1061,13 +1096,16 @@ export default function App() {
       );
       const isBandSafeLocked = Boolean(safeLockByBand[sess.bandId]);
       const hasTamper = sess.tamperActive && (sess.tamperAt || 0) > safeConfirmedAt + 1500;
-      const isMovedExplicitly =
-        Boolean(parentNavPos) || Boolean(refParent?.moved) || Boolean(calibratedChild?.moved);
+      const gpsMargin =
+        refParent && calibratedChild
+          ? Math.max(2.0, (refParent.accuracy + calibratedChild.accuracy) * 0.4)
+          : 3.0;
       const hasDistAlert =
         !isBandSafeLocked &&
-        bandMoved &&
         dist !== null &&
-        dist > (isMovedExplicitly ? sess.safeRadiusMeters : sess.safeRadiusMeters + 0.5);
+        (isMovedExplicitly
+          ? dist > sess.safeRadiusMeters
+          : bothTrueOutdoorGnss && dist > sess.safeRadiusMeters + gpsMargin);
 
       return [
         {
@@ -2076,8 +2114,9 @@ export default function App() {
           onResetParentMovement={handleResetParentMovement}
           isParentManualMoving={Boolean(parentNavPos)}
           stepCount={stepCount}
+          walkingSensorEnabled={walkingSensorEnabled}
           motionPermNeeded={motionPermNeeded}
-          onEnableMotionSensors={handleEnableMotionSensors}
+          onToggleWalkingSensor={handleToggleWalkingSensor}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
@@ -2146,8 +2185,9 @@ export default function App() {
             isParentManualMoving={Boolean(parentNavPos)}
             onArrivedAtChild={handleArrivedAtChild}
             stepCount={stepCount}
+            walkingSensorEnabled={walkingSensorEnabled}
             motionPermNeeded={motionPermNeeded}
-            onEnableMotionSensors={handleEnableMotionSensors}
+            onToggleWalkingSensor={handleToggleWalkingSensor}
             hasActiveChild={Boolean(trackedSession)}
             onPinModeChange={setMapPinModeOpen}
           />

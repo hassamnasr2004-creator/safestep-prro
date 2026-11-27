@@ -16,12 +16,14 @@ export class GpsKalmanFilter {
   private ts = 0;
   private bestRawAccuracy = Infinity;
   private pendingOutlier: GpsPoint | null = null;
+  private pendingIndoorShift: GpsPoint | null = null;
 
   public reset(): void {
     this.variance = -1;
     this.ts = 0;
     this.bestRawAccuracy = Infinity;
     this.pendingOutlier = null;
+    this.pendingIndoorShift = null;
   }
 
   /**
@@ -35,6 +37,7 @@ export class GpsKalmanFilter {
     this.ts = point.ts;
     this.bestRawAccuracy = acc;
     this.pendingOutlier = null;
+    this.pendingIndoorShift = null;
     return {
       ...point,
       accuracy: acc,
@@ -100,42 +103,66 @@ export class GpsKalmanFilter {
 
     this.pendingOutlier = null;
 
-    // 4. Stationary anchor & micro-jitter suppression
+    // 4. Aggressive Stationary Anchor & Indoor Multipath Zero-Drift Lock
     const isStationary =
-      raw.speed === null || raw.speed === undefined || raw.speed < STATIONARY_SPEED_MPS;
-    const jitterBand = Math.max(1.6, Math.min(3.2, measAcc * 0.25));
+      raw.speed === null || raw.speed === undefined || raw.speed < 0.75;
+    // Indoor Wi-Fi/multipath (15–60m accuracy) routinely jumps 6–18m while sitting still;
+    // hold coordinates 100% rock-steady inside the measurement uncertainty radius!
+    const jitterBand = Math.max(3.5, Math.min(20, measAcc * 0.65));
 
     if (isStationary && distMeters < jitterBand) {
-      // If standing still and new reading is noisier than our locked estimate, hold rock-steady
-      if (measAcc > currentEstAcc * 1.15) {
+      this.ts = nowTs;
+      return {
+        lat: this.lat,
+        lng: this.lng,
+        accuracy: Math.min(currentEstAcc, measAcc),
+        speed: 0,
+        ts: nowTs,
+        isCoarse: Math.min(currentEstAcc, measAcc) > COARSE_ACCURACY_THRESHOLD_M,
+      };
+    }
+
+    // If stationary/no-speed AND accuracy is indoor (>12m), require 2 consecutive consistent samples
+    // before accepting ANY shift so single indoor multipath jumps are 100% ignored
+    if (isStationary && measAcc > 12) {
+      if (
+        this.pendingIndoorShift &&
+        haversineMeters(this.pendingIndoorShift, raw) < Math.max(10, measAcc * 0.6) &&
+        nowTs - this.pendingIndoorShift.ts < 8000
+      ) {
+        this.pendingIndoorShift = null;
+      } else {
+        this.pendingIndoorShift = { ...raw, accuracy: measAcc, ts: nowTs };
         this.ts = nowTs;
         return {
           lat: this.lat,
           lng: this.lng,
           accuracy: currentEstAcc,
-          speed: raw.speed,
+          speed: 0,
           ts: nowTs,
           isCoarse: currentEstAcc > COARSE_ACCURACY_THRESHOLD_M,
         };
       }
+    } else {
+      this.pendingIndoorShift = null;
     }
 
-    // 5. Kalman Predict Step: adaptive process noise (tight when stationary, responsive when walking)
+    // 5. Kalman Predict Step: adaptive process noise (tight when stationary, responsive when truly moving)
     const speedMps =
       raw.speed !== null && raw.speed !== undefined && raw.speed >= STATIONARY_SPEED_MPS
         ? Math.min(raw.speed, 8)
-        : distMeters > 4
-        ? 2.2
-        : 0.35;
+        : measAcc <= 10 && distMeters > 5
+        ? 1.8
+        : 0.25;
     this.variance += dtSec * speedMps * speedMps;
 
     // 6. Kalman Update Step: inverse-variance weighting (R = measAcc^2)
     const R = measAcc * measAcc;
     let K = this.variance / (this.variance + R);
 
-    // Extra damping inside stationary jitter band so the pin converges smoothly without creeping
-    if (isStationary && distMeters < jitterBand) {
-      K *= 0.4;
+    // Extra damping when speed is absent so indoor readings cannot pull the pin
+    if (isStationary) {
+      K *= measAcc <= 10 ? 0.5 : 0.25;
     }
 
     this.lat += K * (raw.lat - this.lat);
@@ -144,7 +171,6 @@ export class GpsKalmanFilter {
     this.ts = nowTs;
     this.bestRawAccuracy = Math.min(this.bestRawAccuracy, measAcc);
 
-    // Cap effective displayed accuracy sensibly so it reflects real physical precision
     const estimatedAcc = Math.max(
       Math.min(measAcc, this.bestRawAccuracy * 0.85),
       Math.sqrt(this.variance)

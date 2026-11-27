@@ -88,8 +88,9 @@ interface LiveGpsMapProps {
   isParentManualMoving?: boolean;
   onArrivedAtChild?: () => void;
   stepCount?: number;
+  walkingSensorEnabled?: boolean;
   motionPermNeeded?: boolean;
-  onEnableMotionSensors?: () => void;
+  onToggleWalkingSensor?: () => void;
   hideBottomStatusOnMobile?: boolean;
   hasActiveChild?: boolean;
   onPinModeChange?: (open: boolean) => void;
@@ -419,8 +420,9 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
   isParentManualMoving = false,
   onArrivedAtChild,
   stepCount = 0,
+  walkingSensorEnabled = false,
   motionPermNeeded = false,
-  onEnableMotionSensors,
+  onToggleWalkingSensor,
   hideBottomStatusOnMobile = false,
   hasActiveChild = true,
   onPinModeChange,
@@ -1309,68 +1311,78 @@ export const LiveGpsMap: React.FC<LiveGpsMapProps> = ({
         </div>
       </div>
 
-      {/* Subtle Floating Safe-Zone, Live Step Counter & Signal Pill (Only when an active child exists & Pin Bar is closed) */}
-      {!pickingMyLocation && hasActiveChild && (parentPos || motionPermNeeded) && (
+      {/* Clean Floating Safe-Zone & Explicit Walking Sensor Toggle Pill (Only when an active child exists & Pin Bar is closed) */}
+      {!pickingMyLocation && hasActiveChild && parentPos && (
         <div
           className={`no-print fixed left-3 sm:left-4 bottom-[96px] sm:bottom-[116px] z-[1100] flex-col items-start gap-2 max-w-[calc(100vw-5.5rem)] ${
             hideBottomStatusOnMobile ? 'hidden sm:flex' : 'flex'
           }`}
         >
-          {motionPermNeeded && onEnableMotionSensors && (
-            <button
-              type="button"
-              onClick={onEnableMotionSensors}
-              className="px-3.5 py-2 rounded-full bg-[#007AFF] hover:bg-[#0066D6] text-white text-[11px] font-bold flex items-center gap-1.5 shadow-[0_8px_20px_rgba(0,122,255,0.35)] transition-transform active:scale-95"
-            >
-              <Footprints className="w-3.5 h-3.5" strokeWidth={2.2} />
-              <span>تفعيل حساس الخطوات</span>
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 sm:gap-2 ios-glass rounded-full pl-2 pr-3 sm:pr-3.5 py-1.5 text-[11px] font-semibold text-[#1D1D1F]">
+            <ShieldCheck
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isAlertActive ? 'text-[#FF3B30]' : 'text-[#34C759]'
+              }`}
+              strokeWidth={2.2}
+            />
+            <span className="tabular-nums whitespace-nowrap">النطاق {safeRadiusMeters} م</span>
 
-          {parentPos && (
-            <div className="flex items-center gap-1.5 sm:gap-2 ios-glass rounded-full px-3 sm:px-3.5 py-2 text-[11px] font-semibold text-[#1D1D1F]">
-              <ShieldCheck
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  isAlertActive ? 'text-[#FF3B30]' : 'text-[#34C759]'
-                }`}
-                strokeWidth={2.2}
-              />
-              <span className="tabular-nums whitespace-nowrap">النطاق {safeRadiusMeters} م</span>
-              <span className="w-1 h-1 rounded-full bg-[#C7C7CC]" />
-              <span className="inline-flex items-center gap-1 text-[#007AFF] font-bold tabular-nums whitespace-nowrap">
-                <Footprints className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
-                <span>
-                  {stepCount === 0
-                    ? '0 خطوة'
-                    : stepCount === 1
-                    ? 'خطوة واحدة'
-                    : stepCount === 2
-                    ? 'خطوتان'
-                    : stepCount <= 10
-                    ? `${stepCount} خطوات`
-                    : `${stepCount} خطوة`}
-                </span>
-              </span>
-              <span className="hidden sm:inline-block w-1 h-1 rounded-full bg-[#C7C7CC]" />
-              <span
-                className={`hidden sm:inline tabular-nums ${
-                  parentPos.accuracy <= 12
-                    ? 'text-[#1E8E3E]'
-                    : isHighAccuracy(parentPos)
-                    ? 'text-[#007AFF]'
-                    : 'text-[#FF9500]'
-                }`}
-              >
-                {parentPos.accuracy <= 12
-                  ? `دقة فائقة ${Math.max(1, Math.round(parentPos.accuracy))} م`
+            {onToggleWalkingSensor && (
+              <>
+                <span className="w-1 h-1 rounded-full bg-[#C7C7CC]" />
+                <button
+                  type="button"
+                  onClick={onToggleWalkingSensor}
+                  title={
+                    walkingSensorEnabled
+                      ? 'إيقاف حساس المشي وتثبيت الموقع'
+                      : 'تفعيل حساس المشي الحقيقي (بعد 3 خطوات منتظمة)'
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold tabular-nums whitespace-nowrap transition-all active:scale-95 ${
+                    walkingSensorEnabled
+                      ? 'bg-[#007AFF] text-white shadow-[0_4px_12px_rgba(0,122,255,0.3)]'
+                      : 'bg-black/6 hover:bg-black/10 text-[#6E6E73]'
+                  }`}
+                >
+                  <Footprints className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
+                  <span>
+                    {walkingSensorEnabled
+                      ? stepCount === 0
+                        ? 'المشي مفعّل'
+                        : stepCount === 1
+                        ? 'خطوة واحدة'
+                        : stepCount === 2
+                        ? 'خطوتان'
+                        : stepCount <= 10
+                        ? `${stepCount} خطوات`
+                        : `${stepCount} خطوة`
+                      : motionPermNeeded
+                      ? 'تفعيل المشي'
+                      : 'المشي متوقف'}
+                  </span>
+                </button>
+              </>
+            )}
+
+            <span className="hidden sm:inline-block w-1 h-1 rounded-full bg-[#C7C7CC]" />
+            <span
+              className={`hidden sm:inline tabular-nums whitespace-nowrap ${
+                isLocationPinned || parentPos.accuracy <= 10
+                  ? 'text-[#1E8E3E]'
                   : isHighAccuracy(parentPos)
-                  ? `دقة عالية ${Math.round(parentPos.accuracy)} م`
-                  : parentPos.accuracy <= 45
-                  ? `دقة متوسطة ${Math.round(parentPos.accuracy)} م`
-                  : `موقع تقريبي Wi-Fi (${Math.round(parentPos.accuracy)} م)`}
-              </span>
-            </div>
-          )}
+                  ? 'text-[#007AFF]'
+                  : 'text-[#6E6E73]'
+              }`}
+            >
+              {isLocationPinned
+                ? 'موقع مثبّت 100%'
+                : parentPos.accuracy <= 10
+                ? `GPS فائق ${Math.max(1, Math.round(parentPos.accuracy))} م`
+                : isHighAccuracy(parentPos)
+                ? `ثبات ذكي (${Math.round(parentPos.accuracy)} م)`
+                : 'ثبات داخلي (مثبّت)'}
+            </span>
+          </div>
         </div>
       )}
 
